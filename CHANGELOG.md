@@ -1,3 +1,10 @@
+## [1.16.85](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.84...v1.16.85) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** update module modernc.org/sqlite to v1.64.0 ([094885a](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/094885ad19c4cae830ec8101189a0ca0ec7e0215))
+
 ## [1.16.84](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.83...v1.16.84) (2026-11-30)
 
 ## [1.16.83](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.82...v1.16.83) (2026-11-27)
