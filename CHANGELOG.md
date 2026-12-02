@@ -1,3 +1,5 @@
+## [1.16.86](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.85...v1.16.86) (2026-12-02)
+
 ## [1.16.85](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.84...v1.16.85) (2026-12-01)
 
 
