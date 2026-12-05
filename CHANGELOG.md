@@ -1,3 +1,10 @@
+## [1.16.88](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.87...v1.16.88) (2026-12-05)
+
+
+### Bug Fixes
+
+* **deps:** update module go.opentelemetry.io/contrib/bridges/otelslog to v0.21.1 ([#138](https://github.com/martynvdijke/youtube-playlist-randomizer/issues/138)) ([25e417c](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/25e417cc1a6d04087d8112aa3435c6bbf59b8f69))
+
 ## [1.16.87](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.86...v1.16.87) (2026-12-04)
 
 
