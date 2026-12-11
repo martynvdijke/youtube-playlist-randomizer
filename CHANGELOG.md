@@ -1,3 +1,10 @@
+## [1.16.91](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.90...v1.16.91) (2026-12-11)
+
+
+### Bug Fixes
+
+* **deps:** update all non-major dependencies ([#141](https://github.com/martynvdijke/youtube-playlist-randomizer/issues/141)) ([928789e](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/928789e9dc3c658b6e7df3e4a23237e8b222f81f))
+
 ## [1.16.90](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.89...v1.16.90) (2026-12-08)
 
 ## [1.16.89](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.88...v1.16.89) (2026-12-08)

@@ -1,6 +1,6 @@
 {
   "name": "youtube-playlist-randomizer",
-  "version": "1.16.90",
+  "version": "1.16.91",
   "private": true,
   "scripts": {
     "build": "tsc",
