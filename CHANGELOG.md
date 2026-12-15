@@ -1,3 +1,10 @@
+## [1.16.95](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.94...v1.16.95) (2026-12-15)
+
+
+### Bug Fixes
+
+* **pwa:** correct precache, modal focus and playlist errors ([7ce7fdc](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/7ce7fdca610825c011cb8f0ecc4f96d6a74d1198))
+
 ## [1.16.94](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.93...v1.16.94) (2026-12-15)
 
 
