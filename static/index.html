@@ -58,7 +58,7 @@ document.addEventListener('htmx:configRequest', function(e) {
     <div class="skeleton-card"><div class="skeleton-card-left"><div class="skeleton-checkbox skeleton"></div><div class="skeleton-text-group"><div class="skeleton-line skeleton" style="width:55%"></div><div class="skeleton-line-sm skeleton" style="width:20%"></div></div></div><div class="skeleton-btn skeleton" style="width:60px"></div></div>
   </div>
 
-  <div id="error" class="error hidden"></div>
+  <div id="error" class="error hidden" role="alert" aria-live="polite"></div>
 
   <div id="job-queue" hx-get="/api/jobs/queue/html" hx-trigger="load, every 60s" hx-swap="innerHTML" hx-indicator=".spinner-jobq"></div>
   <div class="spinner spinner-lg spinner-jobq htmx-indicator" style="margin:16px auto;display:block"></div>
@@ -83,25 +83,25 @@ document.addEventListener('htmx:configRequest', function(e) {
 
 <!-- Admin Panel -->
 <div id="admin-panel">
-  <div class="admin-tabs">
-    <button class="admin-tab active" hx-get="/api/admin/logs/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Logs</button>
-    <button class="admin-tab" hx-get="/api/admin/settings/umami/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Analytics</button>
-    <button class="admin-tab" hx-get="/api/admin/settings/otel/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Telemetry</button>
-    <button class="admin-tab" hx-get="/api/admin/settings/gotify/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Notifications</button>
+  <div class="admin-tabs" role="tablist" aria-label="Admin sections">
+    <button type="button" class="admin-tab active" role="tab" aria-selected="true" aria-controls="admin-content" hx-get="/api/admin/logs/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Logs</button>
+    <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/settings/umami/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Analytics</button>
+    <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/settings/otel/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Telemetry</button>
+    <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/settings/gotify/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Notifications</button>
   </div>
-  <div id="admin-content" hx-get="/api/admin/logs/html" hx-trigger="load" hx-swap="innerHTML">
+  <div id="admin-content" role="tabpanel" hx-get="/api/admin/logs/html" hx-trigger="load" hx-swap="innerHTML">
     Loading logs...
   </div>
 </div>
 
 <!-- Randomize Modal -->
-<div id="modal" class="modal hidden"></div>
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title" tabindex="-1"></div>
 
 <!-- Progress Modal -->
-<div id="progress-modal" class="modal hidden"></div>
+<div id="progress-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="progress-modal-title" tabindex="-1"></div>
 
 <!-- Preview Modal -->
-<div id="preview-modal" class="modal hidden"></div>
+<div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="preview-title" tabindex="-1"></div>
 
 <!-- Undo result -->
 <div id="undo-result" class="toast hidden"></div>
@@ -257,21 +257,7 @@ function randomizeSelected() {
     });
 }
 
-function showPreviewModal() {
-  const modal = document.getElementById('preview-modal');
-  if (modal) modal.classList.remove('hidden');
-}
-function closePreviewModal() {
-  const modal = document.getElementById('preview-modal');
-  if (modal) {
-    modal.classList.add('hidden');
-    modal.innerHTML = '';
-  }
-}
-window.showPreviewModal = showPreviewModal;
-window.closePreviewModal = closePreviewModal;
 window.updateSelected = updateSelected;
-window.randomizeSelected = randomizeSelected;
 window.randomizeSelected = randomizeSelected;
 
 // --- PWA Service Worker ---

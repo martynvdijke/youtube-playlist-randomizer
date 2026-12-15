@@ -256,7 +256,15 @@ type (
 		Title      string
 		TotalItems int
 		ShowCount  int
+		Truncated  bool
+		ShowAllURL template.URL
+		YouTubeURL template.URL
 		Items      []PreviewItemData
+	}
+
+	PlaylistErrorData struct {
+		Message  string
+		RetryURL string
 	}
 
 	ModalData struct {

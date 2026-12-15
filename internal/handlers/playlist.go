@@ -60,7 +60,21 @@ func (h *Handlers) handlePlaylistsHTML(w http.ResponseWriter, r *http.Request) {
 
 	playlists, err := client.GetPlaylists(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		if h.logger != nil {
+			h.logger.Warnc(r.Context(), "failed to load playlists", "error", err.Error())
+		}
+		retryURL := "/api/playlists/html"
+		if q := r.URL.Query().Get("q"); q != "" {
+			retryURL += "?q=" + url.QueryEscape(q)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("HX-Retarget", "#error")
+		w.Header().Set("HX-Reswap", "innerHTML")
+		w.WriteHeader(http.StatusInternalServerError)
+		tmpl.ExecuteTemplate(w, "playlistError", PlaylistErrorData{
+			Message:  "We couldn't load your playlists right now. Please try again.",
+			RetryURL: retryURL,
+		})
 		return
 	}
 	if _, err := h.store.AddQuota(store.QuotaListPlaylists); err != nil {
@@ -184,9 +198,13 @@ func (h *Handlers) handlePlaylistPreviewHTML(w http.ResponseWriter, r *http.Requ
 		h.logger.Warnc(r.Context(), "failed to track quota", "error", err.Error())
 	}
 
-	// Take first 50 items for preview
+	title := r.URL.Query().Get("title")
+	totalItems := len(items)
+	showAll := r.URL.Query().Get("all") == "1"
+
+	// Cap the preview at 50 items unless the user explicitly asks for all.
 	maxItems := 50
-	if len(items) > maxItems {
+	if !showAll && len(items) > maxItems {
 		items = items[:maxItems]
 	}
 
@@ -200,13 +218,21 @@ func (h *Handlers) handlePlaylistPreviewHTML(w http.ResponseWriter, r *http.Requ
 		})
 	}
 
-	w.Header().Set("Content-Type", "text/html")
-	tmpl.ExecuteTemplate(w, "previewModal", previewModalData{
-		Title:      r.URL.Query().Get("title"),
-		TotalItems: len(items), // total before truncation
-		ShowCount:  minInt(len(previewItems), maxItems),
+	data := previewModalData{
+		Title:      title,
+		TotalItems: totalItems,
+		ShowCount:  len(previewItems),
+		Truncated:  len(previewItems) < totalItems,
+		YouTubeURL: template.URL("https://www.youtube.com/playlist?list=" + url.QueryEscape(playlistID)),
 		Items:      previewItems,
-	})
+	}
+	if data.Truncated {
+		data.ShowAllURL = template.URL(fmt.Sprintf("/api/playlists/preview/html?id=%s&title=%s&all=1",
+			url.QueryEscape(playlistID), url.QueryEscape(title)))
+	}
+
+	w.Header().Set("Content-Type", "text/html")
+	tmpl.ExecuteTemplate(w, "previewModal", data)
 }
 
 func minInt(a, b int) int {

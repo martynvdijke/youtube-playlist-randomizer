@@ -20,6 +20,13 @@
 
 {{define "emptyPlaylists"}}<p>No playlists found.</p>{{end}}
 
+{{define "playlistError"}}
+<div class="playlist-error">
+  <p>{{.Message}}</p>
+  <button type="button" class="btn btn-secondary btn-sm" hx-get="{{.RetryURL}}" hx-target="#playlist-list" hx-swap="innerHTML" onclick="var e=document.getElementById('error');if(e){e.classList.add('hidden');e.innerHTML='';}">Try again</button>
+</div>
+{{end}}
+
 {{define "playlistCards"}}
 <div class="toolbar-actions fade-in">
   <button id="randomize-selected" class="btn btn-primary hidden" onclick="randomizeSelected()">Randomize Selected (<span id="selected-count">0</span>)</button>
@@ -41,17 +48,17 @@
 {{end}}{{end}}
 
 {{define "previewModal"}}
-<div id="preview-modal" class="modal-content preview-modal-content">
+<div class="modal-content preview-modal-content">
   <div class="preview-header">
-    <h2>{{.Title}}</h2>
-    <span class="preview-count">{{.ShowCount}} of {{.TotalItems}} videos</span>
+    <h2 id="preview-title">{{.Title}}</h2>
+    <span class="preview-count">{{if .Truncated}}Showing first {{.ShowCount}} of {{.TotalItems}} videos{{else}}{{.ShowCount}} videos{{end}}</span>
   </div>
   <div class="preview-scroll">
     {{range .Items}}
     <div class="preview-item">
       {{if .ThumbnailURL}}<img src="{{.ThumbnailURL}}" alt="" class="preview-thumb" loading="lazy">{{end}}
       <div class="preview-info">
-        <a href="https://www.youtube.com/watch?v={{.VideoID}}" target="_blank" class="preview-title">{{.Title}}</a>
+        <a href="https://www.youtube.com/watch?v={{.VideoID}}" target="_blank" rel="noopener" class="preview-title">{{.Title}}</a>
         {{if .ChannelTitle}}<span class="preview-channel">{{.ChannelTitle}}</span>{{end}}
       </div>
     </div>
@@ -59,8 +66,13 @@
     <p class="no-results">No items found.</p>
     {{end}}
   </div>
-  {{if gt .TotalItems 50}}<p class="preview-more">+ {{minus .TotalItems .ShowCount}} more videos not shown</p>{{end}}
+  {{if .Truncated}}
+  <p class="preview-more">Preview capped at {{.ShowCount}} videos &middot; {{minus .TotalItems .ShowCount}} more not shown.
+    {{if .ShowAllURL}}<a href="{{.ShowAllURL}}" hx-get="{{.ShowAllURL}}" hx-target="#preview-modal" hx-swap="innerHTML" hx-on::after-request="showPreviewModal()">Show all {{.TotalItems}}</a>{{end}}
+  </p>
+  {{end}}
   <div class="modal-actions">
+    {{if .YouTubeURL}}<a class="btn btn-secondary" href="{{.YouTubeURL}}" target="_blank" rel="noopener">Open in YouTube</a>{{end}}
     <button type="button" class="btn btn-secondary" onclick="closePreviewModal()">Close</button>
   </div>
 </div>

@@ -1,6 +1,6 @@
 {{define "modal"}}
 <div class="modal-content fade-in">
-  <h2>Randomize Playlist</h2>
+  <h2 id="modal-title">Randomize Playlist</h2>
   <p>{{.Title}}</p>
   <p class="quota-cost {{.QuotaCostClass}}">Estimated quota cost: {{.Cost}} units ({{.QuotaText}})</p>
   {{if .WarningHTML}}{{.WarningHTML}}{{end}}

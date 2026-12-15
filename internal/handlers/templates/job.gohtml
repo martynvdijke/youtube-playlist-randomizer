@@ -1,6 +1,6 @@
 {{define "jobProgressPending"}}
 <div id="progress-content" class="modal-content" hx-get="/api/jobs/{{.JobID}}/html" hx-trigger="every 30000ms" hx-swap="outerHTML">
-  <h2>Queued</h2>
+  <h2 id="progress-modal-title">Queued</h2>
   <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
   <p>Waiting for API quota to become available. The job will run automatically when quota resets.</p>
   <div style="text-align:center;margin-top:12px">
@@ -11,7 +11,7 @@
 
 {{define "jobProgressWorking"}}
 <div id="progress-content" class="modal-content" hx-get="/api/jobs/{{.JobID}}/html" hx-trigger="every 1500ms" hx-swap="outerHTML">
-  <h2>Randomizing...</h2>
+  <h2 id="progress-modal-title">Randomizing...</h2>
   <div class="progress-bar"><div class="progress-fill" style="width:{{.Pct}}%"></div></div>
   <p>{{.Label}}{{if gt .Total 0}} {{.Done}} / {{.Total}}{{end}}</p>
 </div>
@@ -19,7 +19,7 @@
 
 {{define "jobProgressDone"}}
 <div id="progress-result" class="modal-content fade-in" hx-get="/api/quota/html" hx-trigger="load" hx-target="#quota-bar" hx-swap="innerHTML">
-  <h2>✓ Randomization Complete</h2>
+  <h2 id="progress-modal-title">✓ Randomization Complete</h2>
   <div class="progress-bar"><div class="progress-fill progress-done" style="width:100%"></div></div>
   <p style="color:#4caf50;font-weight:500">Playlist created successfully!</p>
   <div id="progress-result" style="text-align:center">
@@ -31,7 +31,7 @@
 
 {{define "jobProgressPaused"}}
 <div id="progress-paused-content" class="modal-content" hx-get="/api/jobs/{{.JobID}}/html" hx-trigger="every 60000ms" hx-swap="outerHTML">
-  <h2>Randomizing...</h2>
+  <h2 id="progress-modal-title">Randomizing...</h2>
   <div class="progress-bar"><div class="progress-fill" style="width:{{.Pct}}%"></div></div>
   <p>Inserted {{.Done}} / {{.Total}} items</p>
   <div class="paused-banner">
@@ -47,7 +47,7 @@
 
 {{define "jobProgressError"}}
 <div id="progress-error-content" class="modal-content">
-  <h2>Randomizing...</h2>
+  <h2 id="progress-modal-title">Randomizing...</h2>
   <div class="progress-bar"><div class="progress-fill" style="width:100%"></div></div>
   <p class="error">{{.Error}}</p>
   <div style="text-align:center;margin-top:12px">
@@ -58,7 +58,7 @@
 
 {{define "jobProgressDefault"}}
 <div id="progress-content" class="modal-content" hx-get="/api/jobs/{{.JobID}}/html" hx-trigger="every 1500ms" hx-swap="outerHTML">
-  <h2>Randomizing...</h2>
+  <h2 id="progress-modal-title">Randomizing...</h2>
   <div class="progress-bar"><div class="progress-fill" style="width:0%"></div></div>
   <p>Starting...</p>
 </div>
@@ -66,12 +66,14 @@
 
 {{define "forceResumePending"}}
 <div id="progress-content" class="modal-content" hx-get="/api/jobs/{{.JobID}}/html" hx-trigger="every 1500ms" hx-swap="outerHTML">
+  <h2 id="progress-modal-title" class="sr-only">Randomizing</h2>
   <p>Force-resumed! Starting job...</p>
 </div>
 {{end}}
 
 {{define "forceResumeContinue"}}
 <div id="progress-content" class="modal-content" hx-get="/api/jobs/{{.JobID}}/html" hx-trigger="every 1500ms" hx-swap="outerHTML">
+  <h2 id="progress-modal-title" class="sr-only">Randomizing</h2>
   <p>Force-resumed! Continuing job...</p>
 </div>
 {{end}}
