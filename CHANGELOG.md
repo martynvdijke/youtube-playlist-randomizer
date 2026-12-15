@@ -1,3 +1,10 @@
+## [1.16.94](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.93...v1.16.94) (2026-12-15)
+
+
+### Bug Fixes
+
+* **deps:** update module google.golang.org/api to v0.319.0 ([#144](https://github.com/martynvdijke/youtube-playlist-randomizer/issues/144)) ([541e82d](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/541e82d9356ddbefed3312dae28248e3250a6ba5))
+
 ## [1.16.93](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.92...v1.16.93) (2026-12-14)
 
 ## [1.16.92](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.91...v1.16.92) (2026-12-14)
