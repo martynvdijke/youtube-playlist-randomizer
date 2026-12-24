@@ -1,3 +1,10 @@
+# [1.17.0](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.98...v1.17.0) (2026-12-24)
+
+
+### Features
+
+* **mcp:** add read-only MCP server ([#148](https://github.com/martynvdijke/youtube-playlist-randomizer/issues/148)) ([20ec2be](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/20ec2be1e9795f2e5ce7b531b1f6393dc9fc386f))
+
 ## [1.16.98](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.97...v1.16.98) (2026-12-21)
 
 ## [1.16.97](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.96...v1.16.97) (2026-12-18)

@@ -24,7 +24,7 @@ import (
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/youtube"
 )
 
-const version = "1.16.98"
+const version = "1.17.0"
 
 func findClientSecret() string {
 	if os.Getenv("DOCKER") == "true" {
