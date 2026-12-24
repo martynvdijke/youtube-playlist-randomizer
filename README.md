@@ -61,6 +61,7 @@ Open http://localhost:6270 and authorize with your Google account.
 | `SESSION_SECRET` | random per start | Key used to sign admin session cookies. Set a long random value to keep sessions valid across restarts. |
 | `COOKIE_SECURE` | `false` | Set to `true` when served over HTTPS so session and CSRF cookies get the `Secure` flag. Also enabled automatically when `OAUTH_CALLBACK_URL` starts with `https://`. |
 | `CORS_ALLOWED_ORIGIN` | — | Single origin allowed to call the API cross-origin. When unset, browsers get no CORS headers (same-origin only). |
+| `YPR_MCP_TOKEN` | — | Bearer token for the read-only MCP endpoint at `POST /api/mcp`. When unset the endpoint denies every request. |
 | `SETTINGS_ENCRYPTION_KEY` | — | Encrypts integration secrets (Gotify token) at rest with AES-256-GCM. Without it secrets are stored as plaintext and are still masked in API/HTML responses. Existing plaintext values keep working and are encrypted the next time they are saved. |
 | `OTEL_SERVICE_NAME` | `youtube-playlist-randomizer` | OpenTelemetry service name |
 | `VERSION` | — | Override version reported in telemetry |
@@ -70,6 +71,7 @@ Open http://localhost:6270 and authorize with your Google account.
 - Admin and state-changing endpoints require a signed `HttpOnly` session cookie obtained from `/login`.
 - OAuth `state` values are random and single-use.
 - The Gotify token is never returned by the API or settings form; leave the token field blank to keep the existing value.
+- `/api/mcp` is bearer-token only (`YPR_MCP_TOKEN`): it ignores session cookies, CSRF tokens and the loopback fallback, and exposes only read-only tools.
 - The OAuth token file is written with `0600` permissions.
 
 ## Development
@@ -103,8 +105,59 @@ The server exposes REST endpoints under `/api/`:
 | `/api/playlists` | GET | List user's playlists |
 | `/api/randomize` | POST | Start a randomize job |
 | `/api/jobs/{id}` | GET | Job status |
+| `/api/mcp` | POST | Read-only MCP server (Streamable HTTP, bearer token `YPR_MCP_TOKEN`) |
 
 See [static/swagger.json](static/swagger.json) for the full API specification.
+
+## MCP Server
+
+The server exposes a read-only [Model Context Protocol](https://modelcontextprotocol.io/)
+server over Streamable HTTP at `POST /api/mcp` (JSON-RPC 2.0). It authenticates
+only with `Authorization: Bearer <YPR_MCP_TOKEN>`; session cookies, CSRF tokens
+and the loopback fallback do not apply to this route. When `YPR_MCP_TOKEN` is
+unset every request is rejected with `401` and a `WWW-Authenticate: Bearer`
+challenge. Requests are POST only (`405` with `Allow: POST` otherwise), batch
+requests are rejected, and bodies over 4 MiB return `413`.
+
+Available tools:
+
+| Tool | Description |
+|---|---|
+| `get_quota` | Today's YouTube API quota: date, used units, limit and remaining usable quota |
+| `list_playlists` | Playlists from the authenticated YouTube account (live API call, 1 quota unit); optional title filter `q` and clamped `limit` |
+| `get_latest_job` | Most recently created randomize job plus its live progress snapshot |
+| `get_job` | One randomize job by `id` (status, playlists, progress, error) |
+| `list_jobs` | Randomize jobs, newest first; `archived: true` lists archived jobs; clamped `limit` |
+| `get_logs` | Application logs, newest first; filters `level`, `source`, `limit`, `offset`; filesystem paths are redacted |
+
+All tools are read-only: there are no tools to start, resume, undo, archive or
+delete jobs, and the endpoint never returns the admin password, session
+cookies, API/OAuth credentials or internal filesystem paths.
+
+Example OpenCode remote MCP configuration:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "ypr": {
+        "type": "remote",
+        "url": "https://ypr.vandijke.xyz/api/mcp",
+        "headers": {
+          "Authorization": "Bearer {env:YPR_MCP_TOKEN}"
+        },
+        "oauth": false,
+        "disabled": false,
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+Set `YPR_MCP_TOKEN` to the same long random value configured on the server
+(for example in `/root/.config/opencode/secrets/ypr_token` and your shell or
+OpenCode environment), and keep it out of version control.
 
 ## How it works
 

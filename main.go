@@ -223,6 +223,7 @@ func main() {
 		SessionSecret:    os.Getenv("SESSION_SECRET"),
 		AllowedOrigin:    os.Getenv("CORS_ALLOWED_ORIGIN"),
 		SecureCookies:    secureCookies,
+		MCPToken:         os.Getenv("YPR_MCP_TOKEN"),
 	})
 
 	// --- HTTP server ---
