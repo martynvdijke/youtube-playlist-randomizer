@@ -60,6 +60,9 @@ type Config struct {
 	// SecureCookies controls the Secure flag on session cookies. Set when
 	// served over HTTPS (directly or via a trusted TLS-terminating proxy).
 	SecureCookies bool
+	// MCPToken is the bearer token for the read-only /api/mcp endpoint
+	// (YPR_MCP_TOKEN). When empty the endpoint denies every request.
+	MCPToken string
 }
 
 // Handlers groups all HTTP handler methods and their dependencies.
@@ -80,6 +83,10 @@ type Handlers struct {
 	sessionKey    []byte
 	allowedOrigin string
 	secureCookies bool
+	mcpToken      string
+
+	// mcpYT overrides the YouTube client used by the MCP server in tests.
+	mcpYT mcpYouTube
 
 	// ytMu guards ytClient, which is replaced at runtime after an OAuth
 	// re-authentication while request handlers read it concurrently.
@@ -119,6 +126,7 @@ func New(cfg *Config) *Handlers {
 		sessionKey:       sessionKey,
 		allowedOrigin:    cfg.AllowedOrigin,
 		secureCookies:    cfg.SecureCookies,
+		mcpToken:         cfg.MCPToken,
 		oauthStates:      make(map[string]time.Time),
 	}
 }
@@ -142,6 +150,9 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 	fs := http.FileServer(http.Dir("static"))
 	mux.Handle("/static/", http.StripPrefix("/static/", fs))
 
+	// Read-only MCP server (Streamable HTTP, bearer token only). It is
+	// outside cookie auth and CSRF: the handler enforces YPR_MCP_TOKEN.
+	mux.HandleFunc("/api/mcp", h.handleMCP)
 	mux.HandleFunc("/api/quota", h.handleQuota)
 	mux.HandleFunc("/api/quota/html", h.handleQuotaHTML)
 	mux.HandleFunc("/api/playlists", h.handlePlaylists)
@@ -391,6 +402,12 @@ func (h *Handlers) CORSMiddleware(next http.Handler) http.Handler {
 // requests.
 func (h *Handlers) CSRFMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The MCP endpoint is bearer-token only machine traffic; it never
+		// uses cookies or CSRF tokens.
+		if r.URL.Path == "/api/mcp" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		// Set CSRF cookie on every response (non-HttpOnly so JS can read it)
 		token := h.csrfToken()
 		http.SetCookie(w, &http.Cookie{

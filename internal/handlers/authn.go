@@ -38,6 +38,11 @@ func (h *Handlers) requiresAuth(r *http.Request) bool {
 	case "/login", "/logout", "/callback":
 		return false
 	}
+	// The MCP endpoint enforces its own bearer token (YPR_MCP_TOKEN) and
+	// must never accept cookie sessions or the loopback fallback.
+	if p == "/api/mcp" {
+		return false
+	}
 	if strings.HasPrefix(p, "/static/") {
 		return false
 	}
