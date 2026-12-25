@@ -2,7 +2,9 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -10,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/job"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/models"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/store"
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/youtube"
 )
 
 const mcpTestToken = "mcp-secret-token-value"
@@ -132,9 +136,12 @@ func (fx *mcpTestFixture) callTool(t *testing.T, name string, args any) (map[str
 }
 
 type stubMCPYouTube struct {
-	playlists []models.Playlist
-	err       error
-	calls     int
+	playlists   []models.Playlist
+	err         error
+	calls       int
+	deleted     []string
+	deleteErr   error
+	deleteCalls int
 }
 
 func (s *stubMCPYouTube) GetPlaylists(ctx context.Context) ([]models.Playlist, error) {
@@ -144,6 +151,15 @@ func (s *stubMCPYouTube) GetPlaylists(ctx context.Context) ([]models.Playlist, e
 
 func (s *stubMCPYouTube) GetPlaylistItems(ctx context.Context, playlistID string) ([]models.PlayListItem, error) {
 	return nil, nil
+}
+
+func (s *stubMCPYouTube) DeletePlaylist(ctx context.Context, playlistID string) error {
+	s.deleteCalls++
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deleted = append(s.deleted, playlistID)
+	return nil
 }
 
 func TestMCP_AuthMethodAndHeaders(t *testing.T) {
@@ -578,5 +594,533 @@ func TestMCP_QuotaPlaylistsJobsAndLogs(t *testing.T) {
 	out, isErr, _ = fx.callTool(t, "get_logs", map[string]any{"limit": 100000, "offset": -5})
 	if isErr || out["count"].(float64) != 3 {
 		t.Errorf("clamped logs: isErr=%v out=%v", isErr, out)
+	}
+}
+
+func newMCPWriteTestFixture(t *testing.T) *mcpTestFixture {
+	t.Helper()
+	fx := newMCPTestFixture(t)
+	fx.h.mcpWrites = true
+	return fx
+}
+
+func (fx *mcpTestFixture) toolNames(t *testing.T) []string {
+	t.Helper()
+	w := fx.postRaw(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("tools/list: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	env := decodeMCPTestEnvelope(t, w)
+	if env.Error != nil {
+		t.Fatalf("tools/list RPC error: %+v", env.Error)
+	}
+	var list struct {
+		Tools []struct {
+			Name        string         `json:"name"`
+			Description string         `json:"description"`
+			InputSchema map[string]any `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(env.Result, &list); err != nil {
+		t.Fatalf("decode tools/list: %v", err)
+	}
+	names := make([]string, 0, len(list.Tools))
+	for _, tool := range list.Tools {
+		names = append(names, tool.Name)
+		if tool.Description == "" {
+			t.Errorf("tool %s has empty description", tool.Name)
+		}
+		if tool.InputSchema["type"] != "object" || tool.InputSchema["additionalProperties"] != false {
+			t.Errorf("tool %s schema = %v", tool.Name, tool.InputSchema)
+		}
+	}
+	return names
+}
+
+func (fx *mcpTestFixture) callToolExpectError(t *testing.T, name string, args any) string {
+	t.Helper()
+	_, isErr, text := fx.callTool(t, name, args)
+	if !isErr {
+		t.Fatalf("tool %s with args %#v: expected tool error, got success: %s", name, args, text)
+	}
+	if text == "" {
+		t.Fatalf("tool %s: expected non-empty error text", name)
+	}
+	return text
+}
+
+type stubRunnerRunCall struct {
+	jobID       string
+	newName     string
+	playlistIDs []string
+}
+
+type stubMCPRunner struct {
+	store       *store.Store
+	runCalls    []stubRunnerRunCall
+	resumeCalls []store.Job
+	getCalls    []string
+	runStatus   job.Status
+	resumeOK    bool
+}
+
+func (s *stubMCPRunner) Run(ctx context.Context, jobID, newName string, playlistIDs ...string) *job.Progress {
+	s.runCalls = append(s.runCalls, stubRunnerRunCall{jobID: jobID, newName: newName, playlistIDs: append([]string(nil), playlistIDs...)})
+	status := s.runStatus
+	if status == "" {
+		status = job.StatusFetching
+	}
+	if s.store != nil {
+		_ = s.store.UpdateJobStatus(jobID, string(status))
+	}
+	return &job.Progress{Status: status}
+}
+
+func (s *stubMCPRunner) Resume(ctx context.Context, j store.Job) *job.Progress {
+	s.resumeCalls = append(s.resumeCalls, j)
+	status := job.StatusInserting
+	if s.store != nil {
+		_ = s.store.UpdateJobStatus(j.ID, string(status))
+	}
+	return &job.Progress{Status: status, Total: j.TotalItems, Done: j.InsertedItems, NewPlaylistID: j.NewPlaylistID}
+}
+
+func (s *stubMCPRunner) GetProgress(jobID string) *job.Progress {
+	s.getCalls = append(s.getCalls, jobID)
+	return nil
+}
+
+func TestMCP_WritesGateOff(t *testing.T) {
+	fx := newMCPTestFixture(t)
+
+	names := fx.toolNames(t)
+	if len(names) != 6 {
+		t.Fatalf("gate off tools/list = %v, want 6 read tools", names)
+	}
+	wantRead := map[string]bool{
+		"get_quota": true, "list_playlists": true, "get_latest_job": true,
+		"get_job": true, "list_jobs": true, "get_logs": true,
+	}
+	for _, name := range names {
+		if !wantRead[name] {
+			t.Errorf("gate off listed unexpected tool %q", name)
+		}
+	}
+	writeTools := []string{"start_randomize_job", "resume_job", "undo_job", "archive_job", "delete_job"}
+	for _, name := range writeTools {
+		if strings.Contains(strings.Join(names, ","), name) {
+			t.Errorf("gate off listed write tool %q", name)
+		}
+		w := fx.postJSON(t, map[string]any{
+			"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": map[string]any{"jobId": "job-1", "newName": "x", "playlistId": "PL1"}},
+		})
+		env := decodeMCPTestEnvelope(t, w)
+		if env.Error == nil || env.Error.Code != -32602 {
+			t.Errorf("gate off %s: expected -32602 disabled error, got %+v result=%s", name, env.Error, env.Result)
+		}
+		if env.Error != nil && !strings.Contains(env.Error.Message, "disabled") {
+			t.Errorf("gate off %s: message = %q, want disabled explanation", name, env.Error.Message)
+		}
+	}
+
+	// No job was created by rejected write calls.
+	out, isErr, text := fx.callTool(t, "list_jobs", map[string]any{})
+	if isErr || out["count"].(float64) != 0 {
+		t.Fatalf("gate off list_jobs: isErr=%v text=%s out=%v", isErr, text, out)
+	}
+	// Read tools still work unchanged.
+	if _, isErr, text := fx.callTool(t, "get_quota", map[string]any{}); isErr {
+		t.Fatalf("gate off get_quota failed: %s", text)
+	}
+}
+
+func TestMCP_WritesGateOnToolListAndAuth(t *testing.T) {
+	fx := newMCPWriteTestFixture(t)
+
+	names := fx.toolNames(t)
+	got := map[string]bool{}
+	for _, n := range names {
+		got[n] = true
+	}
+	want := []string{
+		"get_quota", "list_playlists", "get_latest_job", "get_job", "list_jobs", "get_logs",
+		"start_randomize_job", "resume_job", "undo_job", "archive_job", "delete_job",
+	}
+	if len(names) != len(want) {
+		t.Fatalf("gate on tools count = %d (%v), want %d", len(names), names, len(want))
+	}
+	for _, n := range want {
+		if !got[n] {
+			t.Errorf("gate on tool missing %q", n)
+		}
+	}
+
+	// Write tools are still bearer-token only: cookies and CSRF do not authenticate.
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"archive_job","arguments":{"jobId":"job-1"}}}`
+	for _, headers := range []map[string]string{
+		nil,
+		{"Cookie": "ypr_session=1234567890.deadbeef; csrf_token=abc"},
+		{"Authorization": "Bearer wrong-token"},
+	} {
+		w := fx.do(http.MethodPost, body, headers)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("write call with headers %v: expected 401, got %d: %s", headers, w.Code, w.Body.String())
+		}
+	}
+	// Valid bearer token without CSRF succeeds (unknown job returns a tool error, not 401/403).
+	w := fx.do(http.MethodPost, body, map[string]string{"Authorization": "Bearer " + mcpTestToken})
+	if w.Code != http.StatusOK {
+		t.Fatalf("write call with valid bearer: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Read tools remain intact with writes enabled.
+	out, isErr, text := fx.callTool(t, "get_quota", map[string]any{})
+	if isErr {
+		t.Fatalf("gate on get_quota failed: %s", text)
+	}
+	if q, _ := out["quota"].(map[string]any); q == nil || q["limit"].(float64) != 10000 {
+		t.Errorf("gate on get_quota = %v", out)
+	}
+}
+
+func TestMCP_WriteStrictArgsAndValidation(t *testing.T) {
+	fx := newMCPWriteTestFixture(t)
+
+	jobTools := []string{"resume_job", "undo_job", "archive_job", "delete_job"}
+	for _, name := range jobTools {
+		text := fx.callToolExpectError(t, name, map[string]any{"jobId": "x", "unknownField": true})
+		if !strings.Contains(text, "unknown field") {
+			t.Errorf("%s unknown field error = %q", name, text)
+		}
+		text = fx.callToolExpectError(t, name, map[string]any{"jobId": 123})
+		if !strings.Contains(text, "invalid tool arguments") {
+			t.Errorf("%s wrong type error = %q", name, text)
+		}
+		text = fx.callToolExpectError(t, name, map[string]any{"jobId": "   "})
+		if !strings.Contains(text, "jobId is required") {
+			t.Errorf("%s empty jobId error = %q", name, text)
+		}
+		text = fx.callToolExpectError(t, name, map[string]any{"jobId": strings.Repeat("a", 129)})
+		if !strings.Contains(text, "too long") {
+			t.Errorf("%s long jobId error = %q", name, text)
+		}
+		// Non-object arguments are rejected.
+		if text := fx.callToolExpectError(t, name, json.RawMessage(`["jobId"]`)); !strings.Contains(text, "invalid tool arguments") {
+			t.Errorf("%s array args error = %q", name, text)
+		}
+		// Trailing JSON after the argument object is rejected by the strict decoder.
+		var decoded struct {
+			JobID string `json:"jobId"`
+		}
+		if err := decodeMCPWriteArgs(json.RawMessage(`{"jobId":"x"} {"extra":1}`), &decoded); err == nil || !strings.Contains(err.Error(), "trailing") {
+			t.Errorf("%s trailing args decoder error = %v", name, err)
+		}
+	}
+
+	// start_randomize_job strictness and validation.
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"newName": "Mix", "playlistId": "PL1", "surprise": 1}); !strings.Contains(text, "unknown field") {
+		t.Errorf("start unknown field error = %q", text)
+	}
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"newName": "Mix", "playlistIds": "PL1"}); !strings.Contains(text, "invalid tool arguments") {
+		t.Errorf("start wrong playlistIds type error = %q", text)
+	}
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"playlistId": "PL1"}); !strings.Contains(text, "newName is required") {
+		t.Errorf("start missing newName error = %q", text)
+	}
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"newName": "Mix"}); !strings.Contains(text, "playlistId or playlistIds is required") {
+		t.Errorf("start missing playlists error = %q", text)
+	}
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"newName": "Mix", "playlistIds": []string{"PL1", "  "}}); !strings.Contains(text, "empty") {
+		t.Errorf("start empty playlist id error = %q", text)
+	}
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"newName": "Mix", "playlistId": "PL1"}); !strings.Contains(text, "not authenticated") {
+		t.Errorf("start without YouTube auth error = %q", text)
+	}
+	// With a client but no runner wired: clear error and no persisted job.
+	fx.h.setYTClient(&youtube.Client{})
+	if text := fx.callToolExpectError(t, "start_randomize_job", map[string]any{"newName": "Mix", "playlistId": "PL1"}); !strings.Contains(text, "job runner is not available") {
+		t.Errorf("start without runner error = %q", text)
+	}
+	out, _, _ := fx.callTool(t, "list_jobs", map[string]any{})
+	if out["count"].(float64) != 0 {
+		t.Errorf("failed start persisted jobs: %v", out)
+	}
+}
+
+func TestMCP_StartRandomizeJobPersists(t *testing.T) {
+	fx := newMCPWriteTestFixture(t)
+	fx.h.setYTClient(&youtube.Client{})
+	runner := &stubMCPRunner{store: fx.store}
+	fx.h.mcpRunnerOverride = runner
+
+	out, isErr, text := fx.callTool(t, "start_randomize_job", map[string]any{
+		"playlistIds": []string{"PL1", "PL2"},
+		"newName":     "Road Trip Shuffled",
+	})
+	if isErr {
+		t.Fatalf("start_randomize_job failed: %s", text)
+	}
+	jobID, _ := out["jobId"].(string)
+	if jobID == "" {
+		t.Fatalf("missing jobId: %v", out)
+	}
+	if out["status"] != string(job.StatusFetching) {
+		t.Errorf("start status = %v, want fetching", out["status"])
+	}
+	if prog, _ := out["progress"].(map[string]any); prog == nil || prog["status"] != string(job.StatusFetching) {
+		t.Errorf("start progress = %v", out["progress"])
+	}
+	if len(runner.runCalls) != 1 {
+		t.Fatalf("runner Run calls = %d, want 1", len(runner.runCalls))
+	}
+	call := runner.runCalls[0]
+	if call.jobID != jobID || call.newName != "Road Trip Shuffled" || len(call.playlistIDs) != 2 || call.playlistIDs[0] != "PL1" || call.playlistIDs[1] != "PL2" {
+		t.Errorf("runner Run call = %+v", call)
+	}
+	j, err := fx.store.GetJob(jobID)
+	if err != nil {
+		t.Fatalf("get created job: %v", err)
+	}
+	if j.NewName != "Road Trip Shuffled" || j.Status != "fetching" || j.SourcePlaylistID != "PL1" {
+		t.Errorf("persisted job = %+v", j)
+	}
+	if len(j.SourcePlaylistIDs) != 2 || j.SourcePlaylistIDs[1] != "PL2" {
+		t.Errorf("persisted source IDs = %v", j.SourcePlaylistIDs)
+	}
+
+	// Single playlistId form + trimming.
+	out, isErr, text = fx.callTool(t, "start_randomize_job", map[string]any{
+		"playlistId": " PL3 ",
+		"newName":    "  Single  ",
+	})
+	if isErr {
+		t.Fatalf("start single playlist failed: %s", text)
+	}
+	singleID := out["jobId"].(string)
+	j, err = fx.store.GetJob(singleID)
+	if err != nil {
+		t.Fatalf("get single job: %v", err)
+	}
+	if j.SourcePlaylistID != "PL3" || j.NewName != "Single" {
+		t.Errorf("single persisted job = %+v", j)
+	}
+}
+
+func TestMCP_ResumeJobValidationAndStates(t *testing.T) {
+	fx := newMCPWriteTestFixture(t)
+	fx.h.setYTClient(&youtube.Client{})
+	runner := &stubMCPRunner{store: fx.store}
+	fx.h.mcpRunnerOverride = runner
+
+	if text := fx.callToolExpectError(t, "resume_job", map[string]any{"jobId": "missing"}); !strings.Contains(text, "not found") {
+		t.Errorf("resume missing job error = %q", text)
+	}
+
+	// Non-resumable state.
+	if err := fx.store.CreateJob("job-done", "PL1", "Src", "Done"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.SetJobDone("job-done"); err != nil {
+		t.Fatal(err)
+	}
+	if text := fx.callToolExpectError(t, "resume_job", map[string]any{"jobId": "job-done"}); !strings.Contains(text, "cannot be resumed") {
+		t.Errorf("resume done job error = %q", text)
+	}
+	if len(runner.runCalls) != 0 || len(runner.resumeCalls) != 0 {
+		t.Errorf("resume should not invoke runner for invalid state")
+	}
+
+	// Pending job resumes via Run.
+	if err := fx.store.CreateJob("job-pending", "PLP", "Src", "Pending", "PLQ"); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr, text := fx.callTool(t, "resume_job", map[string]any{"jobId": "job-pending"})
+	if isErr {
+		t.Fatalf("resume pending failed: %s", text)
+	}
+	if out["jobId"] != "job-pending" || out["status"] != string(job.StatusFetching) {
+		t.Errorf("resume pending result = %v", out)
+	}
+	if len(runner.runCalls) != 1 || runner.runCalls[0].jobID != "job-pending" || len(runner.runCalls[0].playlistIDs) != 2 {
+		t.Errorf("resume pending runner calls = %+v", runner.runCalls)
+	}
+	j, _ := fx.store.GetJob("job-pending")
+	if j.Status != "fetching" {
+		t.Errorf("resume pending persisted status = %q", j.Status)
+	}
+
+	// Paused job resumes via Resume.
+	if err := fx.store.CreateJob("job-paused", "PL2", "Src", "Paused"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.UpdateJobProgress("job-paused", 4, "PLNEW"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.SetJobPaused("job-paused"); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr, text = fx.callTool(t, "resume_job", map[string]any{"jobId": "job-paused"})
+	if isErr {
+		t.Fatalf("resume paused failed: %s", text)
+	}
+	if out["jobId"] != "job-paused" || out["status"] != string(job.StatusInserting) {
+		t.Errorf("resume paused result = %v", out)
+	}
+	if len(runner.resumeCalls) != 1 || runner.resumeCalls[0].ID != "job-paused" || runner.resumeCalls[0].NewPlaylistID != "PLNEW" {
+		t.Errorf("resume paused runner calls = %+v", runner.resumeCalls)
+	}
+	j, _ = fx.store.GetJob("job-paused")
+	if j.Status != "inserting" {
+		t.Errorf("resume paused persisted status = %q", j.Status)
+	}
+
+	// Without YouTube client, resume fails before invoking the runner.
+	fx.h.setYTClient(nil)
+	if err := fx.store.CreateJob("job-noauth", "PL3", "Src", "NoAuth"); err != nil {
+		t.Fatal(err)
+	}
+	if text := fx.callToolExpectError(t, "resume_job", map[string]any{"jobId": "job-noauth"}); !strings.Contains(text, "not authenticated") {
+		t.Errorf("resume without YouTube auth error = %q", text)
+	}
+	if len(runner.runCalls) != 1 || len(runner.resumeCalls) != 1 {
+		t.Errorf("resume without auth invoked runner: run=%d resume=%d", len(runner.runCalls), len(runner.resumeCalls))
+	}
+}
+
+func TestMCP_UndoJob(t *testing.T) {
+	fx := newMCPWriteTestFixture(t)
+	stub := &stubMCPYouTube{}
+	fx.h.mcpYT = stub
+
+	if text := fx.callToolExpectError(t, "undo_job", map[string]any{"jobId": "missing"}); !strings.Contains(text, "not found") {
+		t.Errorf("undo missing job error = %q", text)
+	}
+
+	if err := fx.store.CreateJob("job-pending", "PL1", "Src", "New"); err != nil {
+		t.Fatal(err)
+	}
+	if text := fx.callToolExpectError(t, "undo_job", map[string]any{"jobId": "job-pending"}); !strings.Contains(text, "only completed jobs can be undone") {
+		t.Errorf("undo pending error = %q", text)
+	}
+
+	if err := fx.store.CreateJob("job-done-noid", "PL1", "Src", "New"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.SetJobDone("job-done-noid"); err != nil {
+		t.Fatal(err)
+	}
+	if text := fx.callToolExpectError(t, "undo_job", map[string]any{"jobId": "job-done-noid"}); !strings.Contains(text, "no playlist to undo") {
+		t.Errorf("undo no playlist error = %q", text)
+	}
+
+	if err := fx.store.CreateJob("job-done", "PL1", "Src", "New"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.UpdateJobProgress("job-done", 5, "PLNEW"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.SetJobDone("job-done"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete failure leaves the job done and surfaces a tool error.
+	stub.deleteErr = errors.New("youtube unavailable")
+	if text := fx.callToolExpectError(t, "undo_job", map[string]any{"jobId": "job-done"}); !strings.Contains(text, "failed to delete playlist") {
+		t.Errorf("undo delete failure error = %q", text)
+	}
+	if len(stub.deleted) != 0 || stub.deleteCalls != 1 {
+		t.Errorf("undo delete failure calls = %d deleted=%v", stub.deleteCalls, stub.deleted)
+	}
+	j, _ := fx.store.GetJob("job-done")
+	if j.Status != "done" {
+		t.Errorf("undo failed but status changed to %q", j.Status)
+	}
+
+	// No YouTube client -> clear error.
+	fx.h.mcpYT = nil
+	fx.h.setYTClient(nil)
+	if text := fx.callToolExpectError(t, "undo_job", map[string]any{"jobId": "job-done"}); !strings.Contains(text, "not authenticated") {
+		t.Errorf("undo without YouTube auth error = %q", text)
+	}
+	if j, _ := fx.store.GetJob("job-done"); j.Status != "done" {
+		t.Errorf("undo without auth changed status to %q", j.Status)
+	}
+
+	// Success deletes the playlist and persists the undone state.
+	fx.h.mcpYT = stub
+	stub.deleteErr = nil
+	out, isErr, text := fx.callTool(t, "undo_job", map[string]any{"jobId": " job-done "})
+	if isErr {
+		t.Fatalf("undo failed: %s", text)
+	}
+	if out["jobId"] != "job-done" || out["status"] != "undone" || out["deletedPlaylistId"] != "PLNEW" {
+		t.Errorf("undo result = %v", out)
+	}
+	if stub.deleteCalls != 2 || len(stub.deleted) != 1 || stub.deleted[0] != "PLNEW" {
+		t.Errorf("undo delete calls = %d deleted=%v", stub.deleteCalls, stub.deleted)
+	}
+	j, err := fx.store.GetJob("job-done")
+	if err != nil {
+		t.Fatalf("get undone job: %v", err)
+	}
+	if j.Status != "undone" {
+		t.Errorf("undone persisted status = %q", j.Status)
+	}
+}
+
+func TestMCP_ArchiveAndDeleteJob(t *testing.T) {
+	fx := newMCPWriteTestFixture(t)
+
+	for _, name := range []string{"archive_job", "delete_job"} {
+		if text := fx.callToolExpectError(t, name, map[string]any{"jobId": "missing"}); !strings.Contains(text, "not found") {
+			t.Errorf("%s missing job error = %q", name, text)
+		}
+	}
+
+	if err := fx.store.CreateJob("job-arch", "PL1", "Src", "Arch"); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr, text := fx.callTool(t, "archive_job", map[string]any{"jobId": " job-arch "})
+	if isErr {
+		t.Fatalf("archive failed: %s", text)
+	}
+	if out["jobId"] != "job-arch" || out["archived"] != true {
+		t.Errorf("archive result = %v", out)
+	}
+	if j, _ := fx.store.GetJob("job-arch"); !j.Archived {
+		t.Errorf("archive not persisted: %+v", j)
+	}
+	out, isErr, _ = fx.callTool(t, "list_jobs", map[string]any{})
+	if isErr || out["count"].(float64) != 0 {
+		t.Errorf("active jobs after archive = %v", out)
+	}
+	out, isErr, _ = fx.callTool(t, "list_jobs", map[string]any{"archived": true})
+	if isErr || out["count"].(float64) != 1 {
+		t.Errorf("archived jobs after archive = %v", out)
+	}
+
+	if err := fx.store.CreateJob("job-del", "PL2", "Src", "Del"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.store.SaveShuffledItems("job-del", []string{"vid1", "vid2"}); err != nil {
+		t.Fatal(err)
+	}
+	out, isErr, text = fx.callTool(t, "delete_job", map[string]any{"jobId": "job-del"})
+	if isErr {
+		t.Fatalf("delete failed: %s", text)
+	}
+	if out["jobId"] != "job-del" || out["deleted"] != true {
+		t.Errorf("delete result = %v", out)
+	}
+	if _, err := fx.store.GetJob("job-del"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("deleted job still readable: err=%v", err)
+	}
+	if items, err := fx.store.GetUninsertedItems("job-del"); err != nil || len(items) != 0 {
+		t.Errorf("deleted job items remain: items=%v err=%v", items, err)
+	}
+	// Other jobs remain untouched.
+	if j, err := fx.store.GetJob("job-arch"); err != nil || j.ID != "job-arch" {
+		t.Errorf("unrelated job affected by delete: j=%+v err=%v", j, err)
 	}
 }

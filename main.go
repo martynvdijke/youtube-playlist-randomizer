@@ -45,6 +45,17 @@ func findClientSecret() string {
 	return "client_secret.json"
 }
 
+// envTruthy reports whether an opt-in environment flag is enabled. Accepted
+// truthy values are 1, true, yes and enabled (case-insensitive).
+func envTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "enabled":
+		return true
+	default:
+		return false
+	}
+}
+
 func defaultDataDir() string {
 	if os.Getenv("DOCKER") == "true" {
 		return "/db"
@@ -224,6 +235,7 @@ func main() {
 		AllowedOrigin:    os.Getenv("CORS_ALLOWED_ORIGIN"),
 		SecureCookies:    secureCookies,
 		MCPToken:         os.Getenv("YPR_MCP_TOKEN"),
+		MCPWrites:        envTruthy(os.Getenv("MCP_WRITES")),
 	})
 
 	// --- HTTP server ---

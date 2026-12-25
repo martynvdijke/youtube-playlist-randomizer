@@ -60,9 +60,12 @@ type Config struct {
 	// SecureCookies controls the Secure flag on session cookies. Set when
 	// served over HTTPS (directly or via a trusted TLS-terminating proxy).
 	SecureCookies bool
-	// MCPToken is the bearer token for the read-only /api/mcp endpoint
+	// MCPToken is the bearer token for the /api/mcp endpoint
 	// (YPR_MCP_TOKEN). When empty the endpoint denies every request.
 	MCPToken string
+	// MCPWrites enables the opt-in mutating MCP tools (MCP_WRITES). When
+	// false only read-only tools are listed and callable.
+	MCPWrites bool
 }
 
 // Handlers groups all HTTP handler methods and their dependencies.
@@ -84,9 +87,12 @@ type Handlers struct {
 	allowedOrigin string
 	secureCookies bool
 	mcpToken      string
+	mcpWrites     bool
 
 	// mcpYT overrides the YouTube client used by the MCP server in tests.
 	mcpYT mcpYouTube
+	// mcpRunnerOverride overrides the job runner used by MCP write tools in tests.
+	mcpRunnerOverride mcpJobRunner
 
 	// ytMu guards ytClient, which is replaced at runtime after an OAuth
 	// re-authentication while request handlers read it concurrently.
@@ -127,6 +133,7 @@ func New(cfg *Config) *Handlers {
 		allowedOrigin:    cfg.AllowedOrigin,
 		secureCookies:    cfg.SecureCookies,
 		mcpToken:         cfg.MCPToken,
+		mcpWrites:        cfg.MCPWrites,
 		oauthStates:      make(map[string]time.Time),
 	}
 }

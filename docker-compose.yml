@@ -1,0 +1,22 @@
+services:
+  ypr:
+    image: ghcr.io/martynvdijke/ypr:latest
+    ports:
+      - "6270:6270"
+    environment:
+      DOCKER: "true"
+      PORT: "6270"
+      OAUTH_CALLBACK_URL: "http://localhost:6270/callback"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      SESSION_SECRET: "${SESSION_SECRET:-}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      CORS_ALLOWED_ORIGIN: "${CORS_ALLOWED_ORIGIN:-}"
+      YPR_MCP_TOKEN: "${YPR_MCP_TOKEN:-}"
+      # Opt-in MCP write tools; leave false/empty for read-only MCP.
+      MCP_WRITES: "${MCP_WRITES:-false}"
+      SETTINGS_ENCRYPTION_KEY: "${SETTINGS_ENCRYPTION_KEY:-}"
+    volumes:
+      - ./client_secret.json:/config/client_secret.json:ro
+      - ypr-data:/db
+volumes:
+  ypr-data:
