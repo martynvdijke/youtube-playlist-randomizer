@@ -1,3 +1,10 @@
+# [1.18.0](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.17.0...v1.18.0) (2026-12-25)
+
+
+### Features
+
+* **mcp:** add opt-in write tools ([#149](https://github.com/martynvdijke/youtube-playlist-randomizer/issues/149)) ([e8d4112](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/e8d4112e15acd3d64390fd07225da56538645ebb))
+
 # [1.17.0](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.16.98...v1.17.0) (2026-12-24)
 
 
