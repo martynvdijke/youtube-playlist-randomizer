@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/job"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/models"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/store"
 )
@@ -38,11 +40,20 @@ var mcpSupportedLegacyProtocols = []string{
 	"2025-11-25",
 }
 
-// mcpYouTube is the read-only subset of the YouTube client the MCP server
-// needs. Keeping it an interface lets tests substitute a stub without network.
+// mcpYouTube is the subset of the YouTube client the MCP server needs. Keeping
+// it an interface lets tests substitute a stub without network.
 type mcpYouTube interface {
 	GetPlaylists(ctx context.Context) ([]models.Playlist, error)
 	GetPlaylistItems(ctx context.Context, playlistID string) ([]models.PlayListItem, error)
+	DeletePlaylist(ctx context.Context, playlistID string) error
+}
+
+// mcpJobRunner is the subset of the job runner used by MCP write tools. The
+// concrete *job.Runner satisfies it; tests can substitute a stub.
+type mcpJobRunner interface {
+	Run(ctx context.Context, jobID, newName string, playlistIDs ...string) *job.Progress
+	Resume(ctx context.Context, j store.Job) *job.Progress
+	GetProgress(jobID string) *job.Progress
 }
 
 type rpcRequest struct {
@@ -67,8 +78,9 @@ type rpcResponse struct {
 
 var rpcNullID = json.RawMessage("null")
 
-// handleMCP is the HTTP entry point for /api/mcp. It implements a read-only
-// Model Context Protocol server over Streamable HTTP (JSON-RPC 2.0). It is
+// handleMCP is the HTTP entry point for /api/mcp. It implements a Model
+// Context Protocol server over Streamable HTTP (JSON-RPC 2.0). Read tools are
+// always available; mutating tools are opt-in via MCP_WRITES. It is
 // bearer-token only: no session cookie, CSRF token, or loopback fallback is
 // accepted, and it is skipped by the cookie auth and CSRF middleware.
 func (h *Handlers) handleMCP(w http.ResponseWriter, r *http.Request) {
@@ -217,6 +229,10 @@ func (h *Handlers) dispatchMCP(ctx context.Context, req rpcRequest) (any, *rpcEr
 		if len(req.Params) > 0 && json.Unmarshal(req.Params, &params) == nil && mcpSupportedProtocol(params.ProtocolVersion) {
 			version = params.ProtocolVersion
 		}
+		instructions := "Read-only access to the YouTube Playlist Randomizer: current YouTube API quota, playlists from the authenticated YouTube account, randomize jobs and their progress, and application logs. This server cannot start, resume, undo, archive, or delete anything; use the web UI for changes."
+		if h.mcpWrites {
+			instructions = "Access to the YouTube Playlist Randomizer: current YouTube API quota, playlists from the authenticated YouTube account, randomize jobs and their progress, and application logs. Write tools are enabled (MCP_WRITES): start, resume, undo, archive and delete randomize jobs. These mutate your YouTube playlists and job history."
+		}
 		return map[string]any{
 			"protocolVersion": version,
 			"capabilities": map[string]any{
@@ -226,14 +242,14 @@ func (h *Handlers) dispatchMCP(ctx context.Context, req rpcRequest) (any, *rpcEr
 				"name":    mcpServerName,
 				"version": mcpServerVersion,
 			},
-			"instructions": "Read-only access to the YouTube Playlist Randomizer: current YouTube API quota, playlists from the authenticated YouTube account, randomize jobs and their progress, and application logs. This server cannot start, resume, undo, archive, or delete anything; use the web UI for changes.",
+			"instructions": instructions,
 		}, nil
 
 	case "ping":
 		return map[string]any{}, nil
 
 	case "tools/list":
-		return map[string]any{"tools": mcpToolDefinitions()}, nil
+		return map[string]any{"tools": h.mcpToolDefinitions()}, nil
 
 	case "tools/call":
 		var params struct {
@@ -243,7 +259,10 @@ func (h *Handlers) dispatchMCP(ctx context.Context, req rpcRequest) (any, *rpcEr
 		if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
 			return nil, &rpcError{Code: -32602, Message: "tools/call requires a tool name"}
 		}
-		if !mcpToolExists(params.Name) {
+		if !h.mcpToolExists(params.Name) {
+			if mcpWriteToolExists(params.Name) && !h.mcpWrites {
+				return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("tool disabled: %s (MCP writes are not enabled)", params.Name)}
+			}
 			return nil, &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
 		}
 		result, err := h.callMCPTool(ctx, params.Name, params.Arguments)
@@ -305,7 +324,7 @@ func mcpLimitSchema() map[string]any {
 	}
 }
 
-func mcpToolDefinitions() []map[string]any {
+func mcpReadToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "get_quota",
@@ -362,8 +381,73 @@ func mcpToolDefinitions() []map[string]any {
 	}
 }
 
-func mcpToolExists(name string) bool {
-	for _, t := range mcpToolDefinitions() {
+func (h *Handlers) mcpToolDefinitions() []map[string]any {
+	tools := mcpReadToolDefinitions()
+	if h.mcpWrites {
+		tools = append(tools, mcpWriteToolDefinitions()...)
+	}
+	return tools
+}
+
+func mcpWriteToolDefinitions() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "start_randomize_job",
+			"description": "Start a new randomize job: fetch items from one or more source playlists, shuffle them, and create a new YouTube playlist. Equivalent to POST /api/randomize; requires an authenticated YouTube client.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"playlistId":  map[string]any{"type": "string", "description": "Single source YouTube playlist ID. Ignored when playlistIds is non-empty."},
+					"playlistIds": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "description": "Source YouTube playlist IDs to merge and shuffle."},
+					"newName":     map[string]any{"type": "string", "minLength": 1, "description": "Title of the new randomized playlist."},
+				},
+				"required":             []string{"newName"},
+				"anyOf":                []any{map[string]any{"required": []string{"playlistId"}}, map[string]any{"required": []string{"playlistIds"}}},
+				"additionalProperties": false,
+			},
+		},
+		{
+			"name":        "resume_job",
+			"description": "Resume a pending, paused or interrupted randomize job. Equivalent to POST /api/jobs/resume; requires an authenticated YouTube client.",
+			"inputSchema": mcpInputSchema(map[string]any{
+				"jobId": map[string]any{"type": "string", "description": "Job ID to resume."},
+			}, "jobId"),
+		},
+		{
+			"name":        "undo_job",
+			"description": "Undo a completed randomize job by deleting the playlist it created on YouTube and marking the job undone. Equivalent to POST /api/jobs/undo; requires an authenticated YouTube client.",
+			"inputSchema": mcpInputSchema(map[string]any{
+				"jobId": map[string]any{"type": "string", "description": "Completed job ID to undo."},
+			}, "jobId"),
+		},
+		{
+			"name":        "archive_job",
+			"description": "Archive a randomize job so it is hidden from the active job list. Equivalent to POST /api/jobs/archive.",
+			"inputSchema": mcpInputSchema(map[string]any{
+				"jobId": map[string]any{"type": "string", "description": "Job ID to archive."},
+			}, "jobId"),
+		},
+		{
+			"name":        "delete_job",
+			"description": "Delete a randomize job and its stored shuffled items from the database. Equivalent to POST /api/jobs/delete; this does not delete any YouTube playlist.",
+			"inputSchema": mcpInputSchema(map[string]any{
+				"jobId": map[string]any{"type": "string", "description": "Job ID to delete."},
+			}, "jobId"),
+		},
+	}
+}
+
+func mcpWriteToolExists(name string) bool {
+	for _, t := range mcpWriteToolDefinitions() {
+		if t["name"] == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handlers) mcpToolExists(name string) bool {
+	for _, t := range h.mcpToolDefinitions() {
 		if t["name"] == name {
 			return true
 		}
@@ -377,6 +461,23 @@ func decodeMCPArgs(raw json.RawMessage, dst any) error {
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("invalid tool arguments: %v", err)
+	}
+	return nil
+}
+
+// decodeMCPWriteArgs strictly decodes mutating tool arguments: unknown fields
+// and trailing JSON values are rejected instead of being silently ignored.
+func decodeMCPWriteArgs(raw json.RawMessage, dst any) error {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("invalid tool arguments: %v", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("invalid tool arguments: unexpected trailing data")
 	}
 	return nil
 }
@@ -402,6 +503,16 @@ func (h *Handlers) mcpYouTubeClient() mcpYouTube {
 	return c
 }
 
+func (h *Handlers) mcpRunner() mcpJobRunner {
+	if h.mcpRunnerOverride != nil {
+		return h.mcpRunnerOverride
+	}
+	if h.jobRunner == nil {
+		return nil
+	}
+	return h.jobRunner
+}
+
 func (h *Handlers) callMCPTool(ctx context.Context, name string, rawArgs json.RawMessage) (any, error) {
 	switch name {
 	case "get_quota":
@@ -416,6 +527,31 @@ func (h *Handlers) callMCPTool(ctx context.Context, name string, rawArgs json.Ra
 		return h.toolListJobs(rawArgs)
 	case "get_logs":
 		return h.toolGetLogs(rawArgs)
+	case "start_randomize_job":
+		if !h.mcpWrites {
+			return nil, fmt.Errorf("tool disabled: %s (MCP writes are not enabled)", name)
+		}
+		return h.toolStartRandomizeJob(ctx, rawArgs)
+	case "resume_job":
+		if !h.mcpWrites {
+			return nil, fmt.Errorf("tool disabled: %s (MCP writes are not enabled)", name)
+		}
+		return h.toolResumeJob(ctx, rawArgs)
+	case "undo_job":
+		if !h.mcpWrites {
+			return nil, fmt.Errorf("tool disabled: %s (MCP writes are not enabled)", name)
+		}
+		return h.toolUndoJob(ctx, rawArgs)
+	case "archive_job":
+		if !h.mcpWrites {
+			return nil, fmt.Errorf("tool disabled: %s (MCP writes are not enabled)", name)
+		}
+		return h.toolArchiveJob(ctx, rawArgs)
+	case "delete_job":
+		if !h.mcpWrites {
+			return nil, fmt.Errorf("tool disabled: %s (MCP writes are not enabled)", name)
+		}
+		return h.toolDeleteJob(ctx, rawArgs)
 	default:
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
@@ -480,9 +616,11 @@ func (h *Handlers) toolListPlaylists(ctx context.Context, rawArgs json.RawMessag
 
 func (h *Handlers) jobResult(j *store.Job) map[string]any {
 	res := map[string]any{"job": j}
-	if j != nil && h.jobRunner != nil {
-		if p := h.jobRunner.GetProgress(j.ID); p != nil {
-			res["progress"] = p.Snapshot()
+	if j != nil {
+		if runner := h.mcpRunner(); runner != nil {
+			if p := runner.GetProgress(j.ID); p != nil {
+				res["progress"] = p.Snapshot()
+			}
 		}
 	}
 	return res
@@ -599,4 +737,253 @@ func (h *Handlers) toolGetLogs(rawArgs json.RawMessage) (any, error) {
 		"entries": out,
 		"count":   len(out),
 	}, nil
+}
+
+func mcpJobNotFound(id string) error {
+	return fmt.Errorf("job %q not found", id)
+}
+
+func mcpProgressMap(jp *job.Progress) map[string]any {
+	if jp == nil {
+		return nil
+	}
+	snap := jp.Snapshot()
+	m := map[string]any{
+		"status":   snap.Status,
+		"progress": snap.Progress,
+		"total":    snap.Total,
+		"done":     snap.Done,
+	}
+	if snap.NewPlaylistID != "" {
+		m["newPlaylistId"] = snap.NewPlaylistID
+	}
+	if snap.Error != "" {
+		m["error"] = snap.Error
+	}
+	return m
+}
+
+func parseMCPJobID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", fmt.Errorf("jobId is required")
+	}
+	if len(id) > 128 {
+		return "", fmt.Errorf("jobId is too long")
+	}
+	return id, nil
+}
+
+func (h *Handlers) mcpYouTubeUnavailable() error {
+	return fmt.Errorf("YouTube API is not authenticated; sign in through the web UI first")
+}
+
+func (h *Handlers) toolStartRandomizeJob(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		PlaylistID  string   `json:"playlistId"`
+		PlaylistIDs []string `json:"playlistIds"`
+		NewName     string   `json:"newName"`
+	}
+	if err := decodeMCPWriteArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	newName := strings.TrimSpace(args.NewName)
+	if newName == "" {
+		return nil, fmt.Errorf("newName is required")
+	}
+	ids := make([]string, 0, len(args.PlaylistIDs))
+	for _, id := range args.PlaylistIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil, fmt.Errorf("playlistIds must not contain empty values")
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		if id := strings.TrimSpace(args.PlaylistID); id != "" {
+			ids = []string{id}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("playlistId or playlistIds is required")
+	}
+	if h.getYTClient() == nil {
+		return nil, h.mcpYouTubeUnavailable()
+	}
+	runner := h.mcpRunner()
+	if runner == nil {
+		return nil, fmt.Errorf("job runner is not available")
+	}
+	jobID := fmt.Sprintf("%d", time.Now().UnixNano())
+	if err := h.store.CreateJob(jobID, ids[0], "", newName, ids[1:]...); err != nil {
+		return nil, fmt.Errorf("failed to create job")
+	}
+	if h.otel != nil {
+		h.otel.RecordJobCreated(ctx)
+	}
+	jp := runner.Run(ctx, jobID, newName, ids...)
+	res := map[string]any{"jobId": jobID}
+	if prog := mcpProgressMap(jp); prog != nil {
+		res["status"] = prog["status"]
+		res["progress"] = prog
+	}
+	if j, err := h.store.GetJob(jobID); err == nil {
+		res["job"] = j
+	}
+	return res, nil
+}
+
+func (h *Handlers) toolResumeJob(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID string `json:"jobId"`
+	}
+	if err := decodeMCPWriteArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	id, err := parseMCPJobID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	j, err := h.store.GetJob(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, mcpJobNotFound(id)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read job")
+	}
+	if h.getYTClient() == nil {
+		return nil, h.mcpYouTubeUnavailable()
+	}
+	runner := h.mcpRunner()
+	if runner == nil {
+		return nil, fmt.Errorf("job runner is not available")
+	}
+	var jp *job.Progress
+	switch j.Status {
+	case "pending":
+		jp = runner.Run(ctx, j.ID, j.NewName, j.SourcePlaylistIDs...)
+	case "paused", "fetching", "shuffling", "inserting":
+		jp = runner.Resume(ctx, *j)
+	default:
+		return nil, fmt.Errorf("job is in state %s and cannot be resumed", j.Status)
+	}
+	res := map[string]any{"jobId": j.ID}
+	if prog := mcpProgressMap(jp); prog != nil {
+		res["status"] = prog["status"]
+		res["progress"] = prog
+	}
+	if latest, err := h.store.GetJob(j.ID); err == nil {
+		res["job"] = latest
+	} else {
+		res["job"] = j
+	}
+	return res, nil
+}
+
+func (h *Handlers) toolUndoJob(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID string `json:"jobId"`
+	}
+	if err := decodeMCPWriteArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	id, err := parseMCPJobID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	j, err := h.store.GetJob(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, mcpJobNotFound(id)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read job")
+	}
+	if j.Status != "done" {
+		return nil, fmt.Errorf("only completed jobs can be undone (job is in state %s)", j.Status)
+	}
+	if j.NewPlaylistID == "" {
+		return nil, fmt.Errorf("no playlist to undo")
+	}
+	yt := h.mcpYouTubeClient()
+	if yt == nil {
+		return nil, h.mcpYouTubeUnavailable()
+	}
+	if err := yt.DeletePlaylist(ctx, j.NewPlaylistID); err != nil {
+		if h.logger != nil {
+			h.logger.Errorc(ctx, "failed to delete playlist for undo", "jobId", id, "playlistId", j.NewPlaylistID, "error", err.Error())
+		}
+		return nil, fmt.Errorf("failed to delete playlist from YouTube")
+	}
+	if err := h.store.SetJobUndone(id); err != nil {
+		if h.logger != nil {
+			h.logger.Errorc(ctx, "failed to mark job as undone", "jobId", id, "error", err.Error())
+		}
+		return nil, fmt.Errorf("failed to update job status")
+	}
+	if h.logger != nil {
+		h.logger.Infoc(ctx, "Job undone via MCP", "jobId", id, "playlistId", j.NewPlaylistID)
+	}
+	res := map[string]any{
+		"jobId":             id,
+		"status":            "undone",
+		"deletedPlaylistId": j.NewPlaylistID,
+	}
+	if updated, err := h.store.GetJob(id); err == nil {
+		res["job"] = updated
+	}
+	return res, nil
+}
+
+func (h *Handlers) toolArchiveJob(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID string `json:"jobId"`
+	}
+	if err := decodeMCPWriteArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	id, err := parseMCPJobID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := h.store.GetJob(id); errors.Is(err, sql.ErrNoRows) {
+		return nil, mcpJobNotFound(id)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read job")
+	}
+	if err := h.store.ArchiveJob(id); err != nil {
+		if h.logger != nil {
+			h.logger.Errorc(ctx, "failed to archive job", "jobId", id, "error", err.Error())
+		}
+		return nil, fmt.Errorf("failed to archive job")
+	}
+	res := map[string]any{"jobId": id, "archived": true}
+	if updated, err := h.store.GetJob(id); err == nil {
+		res["job"] = updated
+	}
+	return res, nil
+}
+
+func (h *Handlers) toolDeleteJob(ctx context.Context, rawArgs json.RawMessage) (any, error) {
+	var args struct {
+		JobID string `json:"jobId"`
+	}
+	if err := decodeMCPWriteArgs(rawArgs, &args); err != nil {
+		return nil, err
+	}
+	id, err := parseMCPJobID(args.JobID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := h.store.GetJob(id); errors.Is(err, sql.ErrNoRows) {
+		return nil, mcpJobNotFound(id)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read job")
+	}
+	if err := h.store.DeleteJob(id); err != nil {
+		if h.logger != nil {
+			h.logger.Errorc(ctx, "failed to delete job", "jobId", id, "error", err.Error())
+		}
+		return nil, fmt.Errorf("failed to delete job")
+	}
+	return map[string]any{"jobId": id, "deleted": true}, nil
 }
