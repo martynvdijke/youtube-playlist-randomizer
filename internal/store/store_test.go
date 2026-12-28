@@ -786,3 +786,177 @@ func TestSetJobUndone_RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditLogMigrationIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.db")
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	// Re-open an existing database: migrations must be safe to re-run.
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("second Open failed: %v", err)
+	}
+	defer s.Close()
+
+	rows, err := s.db.Query(`PRAGMA table_info(audit_log)`)
+	if err != nil {
+		t.Fatalf("table_info failed: %v", err)
+	}
+	defer rows.Close()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatalf("scan table_info: %v", err)
+		}
+		cols[name] = true
+	}
+	for _, want := range []string{
+		"id", "created_at", "actor_type", "actor_id", "actor_username", "actor_role",
+		"auth_method", "ip", "user_agent", "action", "entity_type", "entity_id",
+		"summary", "metadata", "status", "http_status",
+	} {
+		if !cols[want] {
+			t.Errorf("audit_log missing column %q", want)
+		}
+	}
+
+	idxRows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'audit_log'`)
+	if err != nil {
+		t.Fatalf("index query failed: %v", err)
+	}
+	defer idxRows.Close()
+	indexes := 0
+	for idxRows.Next() {
+		indexes++
+	}
+	for _, idx := range []string{
+		"idx_audit_log_created_at", "idx_audit_log_actor", "idx_audit_log_action",
+		"idx_audit_log_entity", "idx_audit_log_ip",
+	} {
+		var name string
+		if err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, idx).Scan(&name); err != nil {
+			t.Errorf("expected index %q: %v", idx, err)
+		}
+	}
+	if indexes < 5 {
+		t.Errorf("expected at least 5 audit indexes, got %d", indexes)
+	}
+
+	// Recording still works after the reopen.
+	if err := s.RecordAudit(AuditEntry{Action: "test.migration", Summary: "migration test"}); err != nil {
+		t.Fatalf("RecordAudit after reopen failed: %v", err)
+	}
+}
+
+func TestRecordAuditAndListAuditFilters(t *testing.T) {
+	s := newTestStore(t)
+
+	entries := []AuditEntry{
+		{CreatedAt: "2026-01-01T10:00:00Z", ActorType: "admin", ActorID: "admin", ActorUsername: "admin", AuthMethod: "password", IP: "203.0.113.5", Action: "auth.login.success", EntityType: "session", Summary: "admin signed in", Status: AuditStatusSuccess, HTTPStatus: 303},
+		{CreatedAt: "2026-01-02T11:00:00Z", ActorType: "admin", ActorID: "admin", ActorUsername: "admin", AuthMethod: "password", IP: "203.0.113.5", Action: "job.delete", EntityType: "job", EntityID: "job-1", Summary: "admin deleted job job-1", Metadata: `{"job_id":"job-1"}`, Status: AuditStatusSuccess, HTTPStatus: 200},
+		{CreatedAt: "2026-01-03T12:00:00Z", ActorType: "api_token", ActorID: "mcp", ActorUsername: "mcp", AuthMethod: "bearer", IP: "198.51.100.9", Action: "mcp.job.archive", EntityType: "job", EntityID: "job-2", Summary: "mcp archived job job-2", Status: AuditStatusFailure, HTTPStatus: 500, Metadata: "not-json"},
+		{CreatedAt: "2026-01-04T13:00:00Z", ActorType: "admin", ActorID: "admin", ActorUsername: "admin", AuthMethod: "loopback", IP: "127.0.0.1", Action: "randomize.create", EntityType: "job", EntityID: "job-3", Summary: "admin started randomize", Status: AuditStatusSuccess, HTTPStatus: 202, UserAgent: "x"},
+	}
+	for _, e := range entries {
+		if err := s.RecordAudit(e); err != nil {
+			t.Fatalf("RecordAudit failed: %v", err)
+		}
+	}
+
+	all, err := s.ListAudit(AuditFilter{})
+	if err != nil {
+		t.Fatalf("ListAudit failed: %v", err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("expected 4 entries, got %d", len(all))
+	}
+	// Newest first.
+	if all[0].EntityID != "job-3" || all[3].EntityID != "" {
+		t.Errorf("expected newest-first ordering, got first=%q last=%q", all[0].EntityID, all[3].EntityID)
+	}
+	if all[0].Metadata != "{}" {
+		t.Errorf("expected empty metadata stored as {}, got %q", all[0].Metadata)
+	}
+	// Invalid metadata is normalized to valid JSON.
+	if all[1].Metadata != "{}" {
+		t.Errorf("expected invalid metadata normalized to {}, got %q", all[1].Metadata)
+	}
+
+	cases := []struct {
+		name   string
+		filter AuditFilter
+		want   int
+		check  func(t *testing.T, got []AuditEntry)
+	}{
+		{name: "actor username partial", filter: AuditFilter{Actor: "mcp"}, want: 1, check: func(t *testing.T, got []AuditEntry) {
+			if got[0].Action != "mcp.job.archive" {
+				t.Errorf("unexpected action %q", got[0].Action)
+			}
+		}},
+		{name: "action exact", filter: AuditFilter{Action: "job.delete"}, want: 1, check: func(t *testing.T, got []AuditEntry) {
+			if got[0].EntityID != "job-1" {
+				t.Errorf("unexpected entity %q", got[0].EntityID)
+			}
+		}},
+		{name: "action wildcard", filter: AuditFilter{Action: "mcp.%"}, want: 1},
+		{name: "entity type and id", filter: AuditFilter{EntityType: "job", EntityID: "job-2"}, want: 1},
+		{name: "entity type", filter: AuditFilter{EntityType: "job"}, want: 3},
+		{name: "ip", filter: AuditFilter{IP: "203.0.113.5"}, want: 2},
+		{name: "status", filter: AuditFilter{Status: AuditStatusFailure}, want: 1},
+		{name: "date from", filter: AuditFilter{From: "2026-01-03"}, want: 2},
+		{name: "date to", filter: AuditFilter{To: "2026-01-02"}, want: 2},
+		{name: "date range", filter: AuditFilter{From: "2026-01-02", To: "2026-01-03"}, want: 2},
+		{name: "rfc3339 from", filter: AuditFilter{From: "2026-01-04T00:00:00Z"}, want: 1},
+		{name: "limit offset", filter: AuditFilter{Limit: 2, Offset: 1}, want: 2, check: func(t *testing.T, got []AuditEntry) {
+			if got[0].EntityID != "job-2" || got[1].EntityID != "job-1" {
+				t.Errorf("unexpected pagination result: %q, %q", got[0].EntityID, got[1].EntityID)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.ListAudit(tc.filter)
+			if err != nil {
+				t.Fatalf("ListAudit failed: %v", err)
+			}
+			if len(got) != tc.want {
+				t.Fatalf("expected %d entries, got %d: %+v", tc.want, len(got), got)
+			}
+			if tc.check != nil {
+				tc.check(t, got)
+			}
+		})
+	}
+}
+
+func TestRecordAuditTruncatesUserAgent(t *testing.T) {
+	s := newTestStore(t)
+	long := make([]byte, 600)
+	for i := range long {
+		long[i] = 'a'
+	}
+	if err := s.RecordAudit(AuditEntry{Action: "test.ua", UserAgent: string(long)}); err != nil {
+		t.Fatalf("RecordAudit failed: %v", err)
+	}
+	got, err := s.ListAudit(AuditFilter{Action: "test.ua"})
+	if err != nil {
+		t.Fatalf("ListAudit failed: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	if len(got[0].UserAgent) > 256 {
+		t.Errorf("expected User-Agent truncated to <=256, got %d", len(got[0].UserAgent))
+	}
+}

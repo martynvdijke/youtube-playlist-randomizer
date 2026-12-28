@@ -245,6 +245,7 @@ func main() {
 	var handler http.Handler = mux
 	handler = h.CSRFMiddleware(handler)
 	handler = h.AuthMiddleware(handler)
+	handler = h.AuditMiddleware(handler)
 	handler = h.CORSMiddleware(handler)
 	if otel != nil {
 		handler = otel.Middleware(handler)

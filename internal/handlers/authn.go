@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/audit"
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/store"
 )
 
 const (
@@ -288,6 +291,15 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		if h.adminPassword == "" {
 			// Loopback-only mode: no password is configured.
+			if audit.IsLoopbackRequest(r) {
+				h.auditAs(r, adminActorFor(r, "loopback"), "auth.login.loopback", "session", "",
+					"admin entered the admin area via loopback (no password configured)",
+					map[string]any{"loopback": true}, store.AuditStatusSuccess, http.StatusSeeOther)
+			} else {
+				h.auditAs(r, adminActorFor(r, "none"), "auth.login.failure", "session", "",
+					"loopback-only login attempt denied for remote client",
+					map[string]any{"reason": "loopback_only"}, store.AuditStatusDenied, http.StatusSeeOther)
+			}
 			http.Redirect(w, r, safeNext(r.FormValue("next")), http.StatusSeeOther)
 			return
 		}
@@ -296,6 +308,9 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 			if h.logger != nil {
 				h.logger.Warnc(r.Context(), "Failed admin login attempt", "remote", r.RemoteAddr)
 			}
+			h.auditAs(r, adminActorFor(r, "password"), "auth.login.failure", "session", "",
+				"admin failed to sign in: invalid password",
+				map[string]any{"reason": "invalid_password"}, store.AuditStatusFailure, http.StatusUnauthorized)
 			h.renderLogin(w, http.StatusUnauthorized, "Invalid password", next)
 			return
 		}
@@ -303,6 +318,9 @@ func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if h.logger != nil {
 			h.logger.Infoc(r.Context(), "Admin login successful", "remote", r.RemoteAddr)
 		}
+		h.auditAs(r, adminActorFor(r, "password"), "auth.login.success", "session", "",
+			"admin signed in with password",
+			map[string]any{"session_issued": true}, store.AuditStatusSuccess, http.StatusSeeOther)
 		http.Redirect(w, r, next, http.StatusSeeOther)
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -324,10 +342,12 @@ func (h *Handlers) handleLogout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	h.clearSessionCookie(w)
+	actor := h.resolveAuditActor(r)
+	redirectTo := "/"
 	if h.adminPassword != "" {
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
+		redirectTo = "/login"
 	}
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	h.auditAs(r, actor, "auth.logout", "session", "", "admin signed out", nil, store.AuditStatusSuccess, http.StatusSeeOther)
+	h.clearSessionCookie(w)
+	http.Redirect(w, r, redirectTo, http.StatusSeeOther)
 }

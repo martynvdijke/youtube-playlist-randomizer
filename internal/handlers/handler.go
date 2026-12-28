@@ -184,6 +184,8 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 
 	// Admin panel routes
 	mux.HandleFunc("/api/admin/logs/html", h.admin.HandleLogsHTML)
+	mux.HandleFunc("/api/admin/audit", h.admin.HandleAuditAPI)
+	mux.HandleFunc("/api/admin/audit/html", h.admin.HandleAuditHTML)
 	mux.HandleFunc("/api/admin/settings/log_level", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
