@@ -1,3 +1,10 @@
+# [1.19.0](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.18.0...v1.19.0) (2026-12-28)
+
+
+### Features
+
+* add account and operation audit logging ([#150](https://github.com/martynvdijke/youtube-playlist-randomizer/issues/150)) ([2a13a49](https://github.com/martynvdijke/youtube-playlist-randomizer/commit/2a13a496871e2339d682be299dfecf9917da2f52))
+
 # [1.18.0](https://github.com/martynvdijke/youtube-playlist-randomizer/compare/v1.17.0...v1.18.0) (2026-12-25)
 
 
