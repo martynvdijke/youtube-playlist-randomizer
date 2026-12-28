@@ -1,0 +1,51 @@
+{{define "auditViewer"}}
+<div class="admin-audit-controls">
+  <div class="log-count">Showing {{.Total}} audit entries{{if .Offset}} from offset {{.Offset}}{{end}}</div>
+  <form class="admin-audit-filters" hx-get="/api/admin/audit/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="submit, change from:select, keyup changed delay:400ms from:input">
+    <label>Actor: <input type="text" name="actor" placeholder="admin" value="{{.Actor}}"></label>
+    <label>Action: <input type="text" name="action" placeholder="auth.login.success" value="{{.Action}}"></label>
+    <label>Entity type: <input type="text" name="entity_type" placeholder="job" value="{{.EntityType}}"></label>
+    <label>Entity ID: <input type="text" name="entity_id" placeholder="123" value="{{.EntityID}}"></label>
+    <label>IP: <input type="text" name="ip" placeholder="127.0.0.1" value="{{.IP}}"></label>
+    <label>Status: <select name="status">
+      <option value=""{{if eq .Status ""}} selected{{end}}>Any</option>
+      <option value="success"{{if eq .Status "success"}} selected{{end}}>success</option>
+      <option value="failure"{{if eq .Status "failure"}} selected{{end}}>failure</option>
+      <option value="denied"{{if eq .Status "denied"}} selected{{end}}>denied</option>
+    </select></label>
+    <label>From: <input type="date" name="from" value="{{.From}}"></label>
+    <label>To: <input type="date" name="to" value="{{.To}}"></label>
+    <button type="submit" class="btn btn-sm">Filter</button>
+  </form>
+</div>
+<table class="log-table audit-table">
+  <thead>
+    <tr>
+      <th>Time (UTC)</th>
+      <th>Actor</th>
+      <th>IP</th>
+      <th>Action</th>
+      <th>Entity</th>
+      <th>Summary</th>
+      <th>Status</th>
+      <th>Metadata</th>
+    </tr>
+  </thead>
+  <tbody>
+    {{if .Entries}}{{range .Entries}}
+    <tr class="audit-status-{{.Status}}">
+      <td class="log-ts">{{.CreatedAt}}</td>
+      <td class="log-src">{{.ActorUsername}}{{if .ActorType}} ({{.ActorType}}){{end}}{{if .AuthMethod}} via {{.AuthMethod}}{{end}}</td>
+      <td class="log-src">{{.IP}}</td>
+      <td class="log-msg">{{.Action}}</td>
+      <td class="log-src">{{.EntityType}}{{if .EntityID}} #{{.EntityID}}{{end}}</td>
+      <td class="log-msg">{{.Summary}}</td>
+      <td class="log-sev">{{.Status}}{{if .HTTPStatus}} ({{.HTTPStatus}}){{end}}</td>
+      <td class="log-attrs" title="{{.Metadata}}">{{.Metadata}}</td>
+    </tr>
+    {{end}}{{else}}
+    <tr><td colspan="8" class="log-empty">No audit entries found.</td></tr>
+    {{end}}
+  </tbody>
+</table>
+{{end}}

@@ -252,3 +252,260 @@ func TestHandleSettingsGotifyHTML_MethodNotAllowed(t *testing.T) {
 		t.Errorf("expected status 405, got %d", rr.Code)
 	}
 }
+
+func TestHandleAuditAPI_FiltersNewestFirstAndPagination(t *testing.T) {
+	h := newTestHandlers(t)
+	entries := []store.AuditEntry{
+		{CreatedAt: "2026-02-01T10:00:00Z", ActorType: "admin", ActorUsername: "admin", AuthMethod: "password", IP: "203.0.113.5", Action: "auth.login.success", EntityType: "session", Summary: "admin signed in", Status: store.AuditStatusSuccess, HTTPStatus: 303},
+		{CreatedAt: "2026-02-02T10:00:00Z", ActorType: "api_token", ActorUsername: "mcp", AuthMethod: "bearer", IP: "198.51.100.7", Action: "mcp.job.delete", EntityType: "job", EntityID: "job-9", Summary: "mcp deleted job job-9", Status: store.AuditStatusSuccess, HTTPStatus: 200},
+		{CreatedAt: "2026-02-03T10:00:00Z", ActorType: "admin", ActorUsername: "admin", AuthMethod: "password", IP: "203.0.113.5", Action: "job.archive", EntityType: "job", EntityID: "job-1", Summary: "admin archived job job-1", Status: store.AuditStatusSuccess, HTTPStatus: 200},
+	}
+	for _, e := range entries {
+		if err := h.store.RecordAudit(e); err != nil {
+			t.Fatalf("record audit: %v", err)
+		}
+	}
+
+	get := func(query string) auditAPIResponse {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/admin/audit"+query, nil)
+		h.HandleAuditAPI(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 for %q, got %d: %s", query, rr.Code, rr.Body.String())
+		}
+		var resp auditAPIResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response for %q: %v", query, err)
+		}
+		return resp
+	}
+
+	all := get("")
+	if all.Count != 3 || len(all.Entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", all.Count)
+	}
+	if all.Entries[0].EntityID != "job-1" || all.Entries[2].EntityID != "" {
+		t.Errorf("expected newest first ordering, got %q then %q", all.Entries[0].EntityID, all.Entries[2].EntityID)
+	}
+
+	if got := get("?action=job.archive"); got.Count != 1 || got.Entries[0].EntityID != "job-1" {
+		t.Errorf("action filter failed: %+v", got)
+	}
+	if got := get("?actor=mcp"); got.Count != 1 || got.Entries[0].Action != "mcp.job.delete" {
+		t.Errorf("actor filter failed: %+v", got)
+	}
+	if got := get("?entity_type=job&entity_id=job-9"); got.Count != 1 || got.Entries[0].Action != "mcp.job.delete" {
+		t.Errorf("entity filter failed: %+v", got)
+	}
+	if got := get("?ip=203.0.113.5"); got.Count != 2 {
+		t.Errorf("ip filter failed: got %d", got.Count)
+	}
+	if got := get("?status=success"); got.Count != 3 {
+		t.Errorf("status filter failed: got %d", got.Count)
+	}
+	if got := get("?from=2026-02-02&to=2026-02-02"); got.Count != 1 || got.Entries[0].EntityID != "job-9" {
+		t.Errorf("date filter failed: %+v", got)
+	}
+	page := get("?limit=1&offset=1")
+	if page.Count != 1 || page.Limit != 1 || page.Offset != 1 || page.Entries[0].EntityID != "job-9" {
+		t.Errorf("pagination failed: %+v", page)
+	}
+
+	rr := httptest.NewRecorder()
+	h.HandleAuditAPI(rr, httptest.NewRequest(http.MethodPost, "/api/admin/audit", nil))
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Errorf("expected 405 for POST, got %d", rr.Code)
+	}
+}
+
+func TestHandleAuditHTML_RendersEntriesAndFilters(t *testing.T) {
+	h := newTestHandlers(t)
+	if err := h.store.RecordAudit(store.AuditEntry{
+		ActorType: "admin", ActorUsername: "admin", AuthMethod: "password", IP: "203.0.113.5",
+		Action: "job.archive", EntityType: "job", EntityID: "job-42",
+		Summary: "admin archived job job-42", Status: store.AuditStatusSuccess, HTTPStatus: 200,
+		Metadata: `{"job_id":"job-42"}`, UserAgent: "viewer-agent",
+	}); err != nil {
+		t.Fatalf("record audit: %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/admin/audit/html?action=job.archive&actor=admin", nil)
+	h.HandleAuditHTML(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	body := rr.Body.String()
+	for _, want := range []string{"job.archive", "admin archived job job-42", "203.0.113.5", "job-42", "job_id"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected %q in audit viewer HTML", want)
+		}
+	}
+	if !strings.Contains(body, `value="admin"`) || !strings.Contains(body, `value="job.archive"`) {
+		t.Errorf("expected filter values echoed in form")
+	}
+
+	empty := httptest.NewRecorder()
+	h.HandleAuditHTML(empty, httptest.NewRequest(http.MethodGet, "/api/admin/audit/html?action=does.not.exist", nil))
+	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), "No audit entries found") {
+		t.Errorf("expected empty-state message, got %d: %s", empty.Code, empty.Body.String())
+	}
+
+	bad := httptest.NewRecorder()
+	h.HandleAuditHTML(bad, httptest.NewRequest(http.MethodPost, "/api/admin/audit/html", nil))
+	if bad.Code != http.StatusMethodNotAllowed {
+		t.Errorf("expected 405, got %d", bad.Code)
+	}
+}
+
+func TestSettingsAuditRedactsSecrets(t *testing.T) {
+	h := newTestHandlers(t)
+
+	const (
+		gotifySecret = "gotify-super-secret-token-123"
+		emailSecret  = "email-smtp-password-456"
+		aiSecret     = "ai-api-key-789"
+		otelSecret   = "otel-bearer-token-abc"
+	)
+	newReq := func(method, target, body, contentType string) *http.Request {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		req.RemoteAddr = "203.0.113.40:1234"
+		req.AddCookie(&http.Cookie{Name: "ypr_session", Value: "dummy-session"})
+		req.Header.Set("User-Agent", "settings-test-agent")
+		return req
+	}
+	expectOK := func(rr *httptest.ResponseRecorder, name string) {
+		t.Helper()
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", name, rr.Code, rr.Body.String())
+		}
+	}
+
+	rr := httptest.NewRecorder()
+	h.HandleSettingsGotify(rr, newReq(http.MethodPost, "/api/admin/settings/gotify",
+		"url=http://gotify:8080&token="+gotifySecret+"&enabled=true", "application/x-www-form-urlencoded"))
+	expectOK(rr, "gotify")
+
+	rr = httptest.NewRecorder()
+	h.HandleSettingsEmail(rr, newReq(http.MethodPost, "/api/admin/settings/email",
+		`{"smtpPassword":"`+emailSecret+`","smtpHost":"smtp.example.com"}`, "application/json"))
+	expectOK(rr, "email")
+
+	rr = httptest.NewRecorder()
+	h.HandleSettingsAI(rr, newReq(http.MethodPost, "/api/admin/settings/ai",
+		`{"apiKey":"`+aiSecret+`","model":"test-model"}`, "application/json"))
+	expectOK(rr, "ai")
+
+	rr = httptest.NewRecorder()
+	h.HandleSettingsOTel(rr, newReq(http.MethodPost, "/api/admin/settings/otel",
+		`endpoint=http%3A%2F%2Fotel%3A4318&tracesEnabled=true&metricsEnabled=true&traceSampleRate=0.5&headers=`+
+			`%7B%22Authorization%22%3A%22Bearer+`+otelSecret+`%22%7D`, "application/x-www-form-urlencoded"))
+	expectOK(rr, "otel")
+
+	rr = httptest.NewRecorder()
+	h.HandleSettingsUmami(rr, newReq(http.MethodPost, "/api/admin/settings/umami",
+		"url=https://analytics.example.com&websiteId=site-1&scriptUrl=", "application/x-www-form-urlencoded"))
+	expectOK(rr, "umami")
+
+	rr = httptest.NewRecorder()
+	h.HandleLogLevelSet(rr, newReq(http.MethodPost, "/api/admin/settings/log_level", "INFO", ""))
+	expectOK(rr, "log_level")
+
+	entries, err := h.store.ListAudit(store.AuditFilter{})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	if len(entries) < 6 {
+		t.Fatalf("expected at least 6 settings audit entries, got %d", len(entries))
+	}
+	wantActions := map[string]bool{
+		"settings.gotify.update":    false,
+		"settings.email.update":     false,
+		"settings.ai.update":        false,
+		"settings.otel.update":      false,
+		"settings.umami.update":     false,
+		"settings.log_level.update": false,
+	}
+	var gotifyMeta, emailMeta, aiMeta, otelMeta string
+	for _, e := range entries {
+		if _, ok := wantActions[e.Action]; ok {
+			wantActions[e.Action] = true
+		}
+		if e.EntityType != "settings" {
+			continue
+		}
+		if e.ActorType != "admin" || e.ActorUsername != "admin" || e.AuthMethod != "password" {
+			t.Errorf("%s: unexpected actor fields: %+v", e.Action, e)
+		}
+		if e.IP != "203.0.113.40" {
+			t.Errorf("%s: expected IP 203.0.113.40, got %q", e.Action, e.IP)
+		}
+		if e.Status != store.AuditStatusSuccess || e.HTTPStatus != http.StatusOK {
+			t.Errorf("%s: expected success/200, got %s/%d", e.Action, e.Status, e.HTTPStatus)
+		}
+		blob := e.Summary + " " + e.Metadata + " " + e.UserAgent + " " + e.EntityID
+		for _, secret := range []string{gotifySecret, emailSecret, aiSecret, otelSecret} {
+			if strings.Contains(blob, secret) {
+				t.Errorf("%s: secret value leaked into audit entry: %s", e.Action, blob)
+			}
+		}
+		switch e.Action {
+		case "settings.gotify.update":
+			gotifyMeta = e.Metadata
+		case "settings.email.update":
+			emailMeta = e.Metadata
+		case "settings.ai.update":
+			aiMeta = e.Metadata
+		case "settings.otel.update":
+			otelMeta = e.Metadata
+		}
+	}
+	for action, seen := range wantActions {
+		if !seen {
+			t.Errorf("missing audit entry for action %s", action)
+		}
+	}
+	if !strings.Contains(gotifyMeta, `"token_changed":true`) || !strings.Contains(gotifyMeta, `"enabled":true`) {
+		t.Errorf("unexpected gotify audit metadata: %s", gotifyMeta)
+	}
+	if !strings.Contains(emailMeta, `"smtpPassword"`) || !strings.Contains(emailMeta, `"smtpHost"`) {
+		t.Errorf("expected email changed key names in metadata: %s", emailMeta)
+	}
+	if !strings.Contains(aiMeta, `"apiKey"`) || !strings.Contains(aiMeta, `"model"`) {
+		t.Errorf("expected ai changed key names in metadata: %s", aiMeta)
+	}
+	if !strings.Contains(otelMeta, `"headers_changed":true`) || !strings.Contains(otelMeta, `"traces_enabled":true`) {
+		t.Errorf("unexpected otel audit metadata: %s", otelMeta)
+	}
+}
+
+func TestSettingsAuditRecordsFailure(t *testing.T) {
+	h := newTestHandlers(t)
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/settings/gotify",
+		strings.NewReader("url=ftp://bad&token=never-stored-secret&enabled=true"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.RemoteAddr = "203.0.113.41:1234"
+	h.HandleSettingsGotify(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d", rr.Code)
+	}
+	entries, err := h.store.ListAudit(store.AuditFilter{Action: "settings.gotify.update"})
+	if err != nil {
+		t.Fatalf("ListAudit: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 failure entry, got %d", len(entries))
+	}
+	e := entries[0]
+	if e.Status != store.AuditStatusFailure || e.HTTPStatus != http.StatusBadRequest {
+		t.Errorf("expected failure/400, got %s/%d", e.Status, e.HTTPStatus)
+	}
+	if strings.Contains(e.Summary+e.Metadata, "never-stored-secret") {
+		t.Errorf("secret leaked in failure audit: %+v", e)
+	}
+}

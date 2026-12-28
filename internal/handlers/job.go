@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/job"
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/store"
 )
 
 func (h *Handlers) handleJobStatus(w http.ResponseWriter, r *http.Request) {
@@ -53,18 +54,24 @@ func (h *Handlers) handleForceResume(w http.ResponseWriter, r *http.Request) {
 		jobID = r.URL.Query().Get("jobId")
 	}
 	if jobID == "" {
+		h.audit(r, "job.resume", "job", "", "admin resume request rejected: missing job id",
+			map[string]any{"reason": "missing_job_id"}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "Missing job ID")
 		return
 	}
 
 	j, err := h.store.GetJob(jobID)
 	if err != nil {
+		h.audit(r, "job.resume", "job", jobID, fmt.Sprintf("admin resume of job %s failed: job not found", jobID),
+			map[string]any{"job_id": jobID, "reason": "not_found"}, store.AuditStatusFailure, http.StatusNotFound)
 		writeError(w, http.StatusNotFound, "Job not found")
 		return
 	}
 
 	ctx := r.Context()
 	if h.getYTClient() == nil {
+		h.audit(r, "job.resume", "job", jobID, fmt.Sprintf("admin resume of job %s rejected: YouTube API not available", jobID),
+			map[string]any{"job_id": jobID, "reason": "youtube_unavailable", "previous_status": j.Status}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "YouTube API not available")
 		return
 	}
@@ -74,15 +81,31 @@ func (h *Handlers) handleForceResume(w http.ResponseWriter, r *http.Request) {
 	switch j.Status {
 	case "pending":
 		jp := h.jobRunner.Run(ctx, j.ID, j.NewName, j.SourcePlaylistIDs...)
+		status := ""
+		if jp != nil {
+			status = string(jp.Status)
+		}
+		h.audit(r, "job.resume", "job", jobID, fmt.Sprintf("admin started pending job %s (%q)", jobID, j.NewName),
+			map[string]any{"job_id": jobID, "mode": "run", "previous_status": j.Status, "target_playlist_name": j.NewName, "status": status},
+			store.AuditStatusSuccess, http.StatusOK)
 		tmpl.ExecuteTemplate(w, "forceResumePending", ForceResumeData{JobID: jobID})
 		_ = jp
 
 	case "paused", "fetching", "shuffling", "inserting":
 		jp := h.jobRunner.Resume(ctx, *j)
+		status := ""
+		if jp != nil {
+			status = string(jp.Status)
+		}
+		h.audit(r, "job.resume", "job", jobID, fmt.Sprintf("admin resumed in-progress job %s (%q)", jobID, j.NewName),
+			map[string]any{"job_id": jobID, "mode": "continue", "previous_status": j.Status, "target_playlist_name": j.NewName, "status": status},
+			store.AuditStatusSuccess, http.StatusOK)
 		tmpl.ExecuteTemplate(w, "forceResumeContinue", ForceResumeData{JobID: jobID})
 		_ = jp
 
 	default:
+		h.audit(r, "job.resume", "job", jobID, fmt.Sprintf("admin resume of job %s rejected: job is in state %s", jobID, j.Status),
+			map[string]any{"job_id": jobID, "reason": "invalid_state", "previous_status": j.Status}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("Job is in state %s and cannot be resumed", j.Status))
 	}
 }
@@ -181,46 +204,71 @@ func (h *Handlers) handleUndo(w http.ResponseWriter, r *http.Request) {
 		jobID = r.URL.Query().Get("jobId")
 	}
 	if jobID == "" {
+		h.audit(r, "job.undo", "job", "", "admin undo request rejected: missing job id",
+			map[string]any{"reason": "missing_job_id"}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "Missing job ID")
 		return
 	}
 
 	j, err := h.store.GetJob(jobID)
 	if err != nil {
+		h.audit(r, "job.undo", "job", jobID, fmt.Sprintf("admin undo of job %s failed: job not found", jobID),
+			map[string]any{"job_id": jobID, "reason": "not_found"}, store.AuditStatusFailure, http.StatusNotFound)
 		writeError(w, http.StatusNotFound, "Job not found")
 		return
 	}
 
 	if j.Status != "done" {
+		h.audit(r, "job.undo", "job", jobID, fmt.Sprintf("admin undo of job %s rejected: job is in state %s", jobID, j.Status),
+			map[string]any{"job_id": jobID, "reason": "invalid_state", "previous_status": j.Status}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "Only completed jobs can be undone")
 		return
 	}
 
 	if j.NewPlaylistID == "" {
+		h.audit(r, "job.undo", "job", jobID, fmt.Sprintf("admin undo of job %s rejected: no playlist to delete", jobID),
+			map[string]any{"job_id": jobID, "reason": "no_playlist"}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "No playlist to undo")
 		return
 	}
 
 	client := h.getYTClient()
 	if client == nil {
+		h.audit(r, "job.undo", "job", jobID, fmt.Sprintf("admin undo of job %s rejected: YouTube API not available", jobID),
+			map[string]any{"job_id": jobID, "reason": "youtube_unavailable", "playlist_id": j.NewPlaylistID}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "YouTube API not available")
 		return
 	}
 
 	// Delete the created playlist from YouTube
 	if err := client.DeletePlaylist(r.Context(), j.NewPlaylistID); err != nil {
-		h.logger.Errorc(r.Context(), "failed to delete playlist for undo", "jobId", jobID, "playlistId", j.NewPlaylistID, "error", err.Error())
+		if h.logger != nil {
+			h.logger.Errorc(r.Context(), "failed to delete playlist for undo", "jobId", jobID, "playlistId", j.NewPlaylistID, "error", err.Error())
+		}
+		h.audit(r, "job.undo", "job", jobID, fmt.Sprintf("admin undo of job %s failed: could not delete playlist %s", jobID, j.NewPlaylistID),
+			map[string]any{"job_id": jobID, "reason": "playlist_delete_failed", "playlist_id": j.NewPlaylistID}, store.AuditStatusFailure, http.StatusInternalServerError)
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to delete playlist: %v", err))
 		return
 	}
 
 	if err := h.store.SetJobUndone(jobID); err != nil {
-		h.logger.Errorc(r.Context(), "failed to mark job as undone", "jobId", jobID, "error", err.Error())
+		if h.logger != nil {
+			h.logger.Errorc(r.Context(), "failed to mark job as undone", "jobId", jobID, "error", err.Error())
+		}
+		h.audit(r, "job.undo", "job", jobID, fmt.Sprintf("admin undo of job %s failed: could not update job status", jobID),
+			map[string]any{"job_id": jobID, "reason": "status_update_failed", "deleted_playlist_id": j.NewPlaylistID}, store.AuditStatusFailure, http.StatusInternalServerError)
 		writeError(w, http.StatusInternalServerError, "Failed to update job status")
 		return
 	}
 
-	h.logger.Infoc(r.Context(), "Job undone", "jobId", jobID, "playlistId", j.NewPlaylistID)
+	if h.logger != nil {
+		h.logger.Infoc(r.Context(), "Job undone", "jobId", jobID, "playlistId", j.NewPlaylistID)
+	}
+
+	h.audit(r, "job.undo", "job", jobID,
+		fmt.Sprintf("admin undid job %s (%q) and deleted playlist %s", jobID, j.NewName, j.NewPlaylistID),
+		map[string]any{"job_id": jobID, "target_playlist_name": j.NewName, "deleted_playlist_id": j.NewPlaylistID, "status": "undone"},
+		store.AuditStatusSuccess, http.StatusOK)
 
 	// Redirect back to the job queue HTML
 	w.Header().Set("Content-Type", "text/html")
@@ -240,17 +288,28 @@ func (h *Handlers) handleArchiveJob(w http.ResponseWriter, r *http.Request) {
 		jobID = r.URL.Query().Get("jobId")
 	}
 	if jobID == "" {
+		h.audit(r, "job.archive", "job", "", "admin archive request rejected: missing job id",
+			map[string]any{"reason": "missing_job_id"}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "Missing job ID")
 		return
 	}
 
 	if err := h.store.ArchiveJob(jobID); err != nil {
-		h.logger.Errorc(r.Context(), "failed to archive job", "jobId", jobID, "error", err.Error())
+		if h.logger != nil {
+			h.logger.Errorc(r.Context(), "failed to archive job", "jobId", jobID, "error", err.Error())
+		}
+		h.audit(r, "job.archive", "job", jobID, fmt.Sprintf("admin archive of job %s failed", jobID),
+			map[string]any{"job_id": jobID}, store.AuditStatusFailure, http.StatusInternalServerError)
 		writeError(w, http.StatusInternalServerError, "Failed to archive job")
 		return
 	}
 
-	h.logger.Infoc(r.Context(), "Job archived", "jobId", jobID)
+	if h.logger != nil {
+		h.logger.Infoc(r.Context(), "Job archived", "jobId", jobID)
+	}
+
+	h.audit(r, "job.archive", "job", jobID, fmt.Sprintf("admin archived job %s", jobID),
+		map[string]any{"job_id": jobID}, store.AuditStatusSuccess, http.StatusOK)
 
 	// Return an empty response to trigger HTMX removal of the row
 	w.Header().Set("Content-Type", "text/html")
@@ -269,17 +328,28 @@ func (h *Handlers) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		jobID = r.URL.Query().Get("jobId")
 	}
 	if jobID == "" {
+		h.audit(r, "job.delete", "job", "", "admin delete request rejected: missing job id",
+			map[string]any{"reason": "missing_job_id"}, store.AuditStatusFailure, http.StatusBadRequest)
 		writeError(w, http.StatusBadRequest, "Missing job ID")
 		return
 	}
 
 	if err := h.store.DeleteJob(jobID); err != nil {
-		h.logger.Errorc(r.Context(), "failed to delete job", "jobId", jobID, "error", err.Error())
+		if h.logger != nil {
+			h.logger.Errorc(r.Context(), "failed to delete job", "jobId", jobID, "error", err.Error())
+		}
+		h.audit(r, "job.delete", "job", jobID, fmt.Sprintf("admin deletion of job %s failed", jobID),
+			map[string]any{"job_id": jobID}, store.AuditStatusFailure, http.StatusInternalServerError)
 		writeError(w, http.StatusInternalServerError, "Failed to delete job")
 		return
 	}
 
-	h.logger.Infoc(r.Context(), "Job deleted", "jobId", jobID)
+	if h.logger != nil {
+		h.logger.Infoc(r.Context(), "Job deleted", "jobId", jobID)
+	}
+
+	h.audit(r, "job.delete", "job", jobID, fmt.Sprintf("admin deleted job %s", jobID),
+		map[string]any{"job_id": jobID}, store.AuditStatusSuccess, http.StatusOK)
 
 	// Return success — HTMX removes the row
 	w.Header().Set("Content-Type", "text/html")

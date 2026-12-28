@@ -228,6 +228,9 @@ func (h *Handlers) HandleSettingsOTel(w http.ResponseWriter, r *http.Request) {
 
 		if endpoint != "" && !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
 			h.logger.Errorc(r.Context(), "Invalid OTel endpoint URL scheme", "url", endpoint)
+			h.recordAudit(r, "settings.otel.update", "otel", "admin update of OpenTelemetry settings rejected: invalid endpoint scheme",
+				map[string]any{"reason": "invalid_endpoint_scheme", "keys": []string{"endpoint", "traces_enabled", "metrics_enabled", "trace_sample_rate", "headers"}},
+				store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusBadRequest)
 			adminTmpl.ExecuteTemplate(w, "errorSpan", errorData{Error: "URL must start with http:// or https://"})
@@ -237,6 +240,9 @@ func (h *Handlers) HandleSettingsOTel(w http.ResponseWriter, r *http.Request) {
 		// Validate sample rate
 		if rate, err := strconv.ParseFloat(traceSampleRate, 64); err != nil || rate < 0 || rate > 1 {
 			h.logger.Errorc(r.Context(), "Invalid OTel trace sample rate", "rate", traceSampleRate)
+			h.recordAudit(r, "settings.otel.update", "otel", "admin update of OpenTelemetry settings rejected: invalid trace sample rate",
+				map[string]any{"reason": "invalid_sample_rate"},
+				store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusBadRequest)
 			adminTmpl.ExecuteTemplate(w, "errorSpan", errorData{Error: "Trace sample rate must be a number between 0 and 1"})
@@ -248,6 +254,9 @@ func (h *Handlers) HandleSettingsOTel(w http.ResponseWriter, r *http.Request) {
 			var dummy map[string]string
 			if err := json.Unmarshal([]byte(headers), &dummy); err != nil {
 				h.logger.Errorc(r.Context(), "Invalid OTel headers JSON", "error", err.Error())
+				h.recordAudit(r, "settings.otel.update", "otel", "admin update of OpenTelemetry settings rejected: invalid headers JSON",
+					map[string]any{"reason": "invalid_headers_json"},
+					store.AuditStatusFailure, http.StatusBadRequest)
 				w.Header().Set("Content-Type", "text/html")
 				w.WriteHeader(http.StatusBadRequest)
 				adminTmpl.ExecuteTemplate(w, "errorSpan", errorData{Error: "Headers must be a valid JSON object"})
@@ -265,6 +274,9 @@ func (h *Handlers) HandleSettingsOTel(w http.ResponseWriter, r *http.Request) {
 		for key, val := range saves {
 			if err := h.store.SetSetting(key, val); err != nil {
 				h.logger.Errorc(r.Context(), "Failed to save OTel setting", "key", key, "error", err.Error())
+				h.recordAudit(r, "settings.otel.update", "otel", "admin update of OpenTelemetry settings failed while saving "+key,
+					map[string]any{"reason": "save_failed", "failed_key": key},
+					store.AuditStatusFailure, http.StatusInternalServerError)
 				w.Header().Set("Content-Type", "text/html")
 				w.WriteHeader(http.StatusInternalServerError)
 				adminTmpl.ExecuteTemplate(w, "errorSpan", errorData{Error: "Failed to save setting"})
@@ -273,6 +285,17 @@ func (h *Handlers) HandleSettingsOTel(w http.ResponseWriter, r *http.Request) {
 		}
 
 		h.logger.Infoc(r.Context(), "OTel settings updated", "traces", tracesEnabled, "metrics", metricsEnabled, "sample_rate", traceSampleRate)
+		// Never record header values: they may carry Authorization tokens.
+		h.recordAudit(r, "settings.otel.update", "otel", "admin updated OpenTelemetry settings",
+			map[string]any{
+				"traces_enabled":    tracesEnabled == "true",
+				"metrics_enabled":   metricsEnabled == "true",
+				"trace_sample_rate": traceSampleRate,
+				"endpoint_set":      endpoint != "",
+				"headers_changed":   headers != "",
+				"changed_keys":      []string{"endpoint", "traces_enabled", "metrics_enabled", "trace_sample_rate", "headers"},
+			},
+			store.AuditStatusSuccess, http.StatusOK)
 		w.Header().Set("Content-Type", "text/html")
 		adminTmpl.ExecuteTemplate(w, "savedOk", nil)
 
@@ -316,6 +339,8 @@ func (h *Handlers) HandleSettingsEmail(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			h.logger.Errorc(r.Context(), "Failed to update email settings", "error", err.Error())
+			h.recordAudit(r, "settings.email.update", "email", "admin update of email settings failed: could not read request body",
+				map[string]any{"reason": "read_failed"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"bad request"}`)
@@ -323,6 +348,8 @@ func (h *Handlers) HandleSettingsEmail(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(body) == 0 {
 			h.logger.Errorc(r.Context(), "Failed to update email settings", "reason", "empty body")
+			h.recordAudit(r, "settings.email.update", "email", "admin update of email settings rejected: empty body",
+				map[string]any{"reason": "empty_body"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"empty body"}`)
@@ -331,6 +358,8 @@ func (h *Handlers) HandleSettingsEmail(w http.ResponseWriter, r *http.Request) {
 		var dummy any
 		if err := json.Unmarshal(body, &dummy); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to update email settings", "reason", "invalid JSON")
+			h.recordAudit(r, "settings.email.update", "email", "admin update of email settings rejected: invalid JSON",
+				map[string]any{"reason": "invalid_json"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"invalid JSON"}`)
@@ -338,12 +367,17 @@ func (h *Handlers) HandleSettingsEmail(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.store.SetSetting("settings_email", string(body)); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to update email settings", "error", err.Error())
+			h.recordAudit(r, "settings.email.update", "email", "admin update of email settings failed",
+				map[string]any{"reason": "save_failed"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
 			return
 		}
 		h.logger.Warnc(r.Context(), "Email settings updated")
+		// Only the changed key names are recorded; values may hold SMTP secrets.
+		h.recordAudit(r, "settings.email.update", "email", "admin updated email settings",
+			map[string]any{"changed_keys": jsonObjectKeys(body)}, store.AuditStatusSuccess, http.StatusOK)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 
@@ -368,6 +402,8 @@ func (h *Handlers) HandleSettingsAI(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			h.logger.Errorc(r.Context(), "Failed to update AI settings", "error", err.Error())
+			h.recordAudit(r, "settings.ai.update", "ai", "admin update of AI settings failed: could not read request body",
+				map[string]any{"reason": "read_failed"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"bad request"}`)
@@ -375,6 +411,8 @@ func (h *Handlers) HandleSettingsAI(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(body) == 0 {
 			h.logger.Errorc(r.Context(), "Failed to update AI settings", "reason", "empty body")
+			h.recordAudit(r, "settings.ai.update", "ai", "admin update of AI settings rejected: empty body",
+				map[string]any{"reason": "empty_body"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"empty body"}`)
@@ -383,6 +421,8 @@ func (h *Handlers) HandleSettingsAI(w http.ResponseWriter, r *http.Request) {
 		var dummy any
 		if err := json.Unmarshal(body, &dummy); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to update AI settings", "reason", "invalid JSON")
+			h.recordAudit(r, "settings.ai.update", "ai", "admin update of AI settings rejected: invalid JSON",
+				map[string]any{"reason": "invalid_json"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"invalid JSON"}`)
@@ -390,12 +430,17 @@ func (h *Handlers) HandleSettingsAI(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.store.SetSetting("settings_ai", string(body)); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to update AI settings", "error", err.Error())
+			h.recordAudit(r, "settings.ai.update", "ai", "admin update of AI settings failed",
+				map[string]any{"reason": "save_failed"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
 			return
 		}
 		h.logger.Warnc(r.Context(), "AI settings updated")
+		// Only the changed key names are recorded; values may hold API keys.
+		h.recordAudit(r, "settings.ai.update", "ai", "admin updated AI settings",
+			map[string]any{"changed_keys": jsonObjectKeys(body)}, store.AuditStatusSuccess, http.StatusOK)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 
@@ -432,6 +477,8 @@ func (h *Handlers) HandleSettingsUmami(w http.ResponseWriter, r *http.Request) {
 
 		if url != "" && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 			h.logger.Errorc(r.Context(), "Invalid umami URL scheme", "url", url)
+			h.recordAudit(r, "settings.umami.update", "umami", "admin update of Umami settings rejected: invalid URL scheme",
+				map[string]any{"reason": "invalid_url_scheme"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"url must start with http:// or https://"}`)
@@ -440,6 +487,8 @@ func (h *Handlers) HandleSettingsUmami(w http.ResponseWriter, r *http.Request) {
 
 		if err := h.store.SetSetting("umami_url", url); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to save umami URL", "error", err.Error())
+			h.recordAudit(r, "settings.umami.update", "umami", "admin update of Umami settings failed while saving url",
+				map[string]any{"reason": "save_failed", "failed_key": "umami_url"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
@@ -447,6 +496,8 @@ func (h *Handlers) HandleSettingsUmami(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.store.SetSetting("umami_website_id", websiteID); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to save umami website ID", "error", err.Error())
+			h.recordAudit(r, "settings.umami.update", "umami", "admin update of Umami settings failed while saving website id",
+				map[string]any{"reason": "save_failed", "failed_key": "umami_website_id"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
@@ -454,12 +505,22 @@ func (h *Handlers) HandleSettingsUmami(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := h.store.SetSetting("umami_script_url", scriptURL); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to save umami script URL", "error", err.Error())
+			h.recordAudit(r, "settings.umami.update", "umami", "admin update of Umami settings failed while saving script url",
+				map[string]any{"reason": "save_failed", "failed_key": "umami_script_url"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
 			return
 		}
 		h.logger.Infoc(r.Context(), "Umami analytics settings updated")
+		h.recordAudit(r, "settings.umami.update", "umami", "admin updated Umami analytics settings",
+			map[string]any{
+				"url_set":        url != "",
+				"website_id_set": websiteID != "",
+				"script_url_set": scriptURL != "",
+				"changed_keys":   []string{"url", "websiteId", "scriptUrl"},
+			},
+			store.AuditStatusSuccess, http.StatusOK)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 
@@ -524,6 +585,8 @@ func (h *Handlers) HandleSettingsGotify(w http.ResponseWriter, r *http.Request) 
 
 		if url != "" && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 			h.logger.Errorc(r.Context(), "Invalid Gotify URL scheme", "url", url)
+			h.recordAudit(r, "settings.gotify.update", "gotify", "admin update of Gotify settings rejected: invalid URL scheme",
+				map[string]any{"reason": "invalid_url_scheme"}, store.AuditStatusFailure, http.StatusBadRequest)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, `{"error":"url must start with http:// or https://"}`)
@@ -532,23 +595,31 @@ func (h *Handlers) HandleSettingsGotify(w http.ResponseWriter, r *http.Request) 
 
 		if err := h.store.SetSetting("gotify_url", url); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to save Gotify URL", "error", err.Error())
+			h.recordAudit(r, "settings.gotify.update", "gotify", "admin update of Gotify settings failed while saving url",
+				map[string]any{"reason": "save_failed", "failed_key": "gotify_url"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
 			return
 		}
+		tokenChanged := false
 		// A blank or masked token means "leave the stored token unchanged".
 		if token != "" && token != maskedSecret {
 			if err := h.store.SetSecretSetting("gotify_token", token); err != nil {
 				h.logger.Errorc(r.Context(), "Failed to save Gotify token", "error", err.Error())
+				h.recordAudit(r, "settings.gotify.update", "gotify", "admin update of Gotify settings failed while saving token",
+					map[string]any{"reason": "save_failed", "failed_key": "gotify_token"}, store.AuditStatusFailure, http.StatusInternalServerError)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusInternalServerError)
 				fmt.Fprint(w, `{"error":"internal error"}`)
 				return
 			}
+			tokenChanged = true
 		}
 		if err := h.store.SetSetting("gotify_enabled", enabled); err != nil {
 			h.logger.Errorc(r.Context(), "Failed to save Gotify enabled", "error", err.Error())
+			h.recordAudit(r, "settings.gotify.update", "gotify", "admin update of Gotify settings failed while saving enabled state",
+				map[string]any{"reason": "save_failed", "failed_key": "gotify_enabled"}, store.AuditStatusFailure, http.StatusInternalServerError)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprint(w, `{"error":"internal error"}`)
@@ -556,6 +627,15 @@ func (h *Handlers) HandleSettingsGotify(w http.ResponseWriter, r *http.Request) 
 		}
 
 		h.logger.Infoc(r.Context(), "Gotify notification settings updated", "enabled", enabled)
+		// Never record the Gotify token value, only whether it changed.
+		h.recordAudit(r, "settings.gotify.update", "gotify", "admin updated Gotify notification settings",
+			map[string]any{
+				"url_set":       url != "",
+				"enabled":       enabled == "true",
+				"token_changed": tokenChanged,
+				"changed_keys":  []string{"url", "token", "enabled"},
+			},
+			store.AuditStatusSuccess, http.StatusOK)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 
@@ -590,6 +670,8 @@ func (h *Handlers) HandleLogLevelSet(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		h.logger.Errorc(r.Context(), "Failed to read request body", "error", err.Error())
+		h.recordAudit(r, "settings.log_level.update", "log_level", "admin update of log level failed: could not read request body",
+			map[string]any{"reason": "read_failed"}, store.AuditStatusFailure, http.StatusBadRequest)
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
@@ -599,6 +681,8 @@ func (h *Handlers) HandleLogLevelSet(w http.ResponseWriter, r *http.Request) {
 	}
 	if level == "" {
 		h.logger.Warnc(r.Context(), "Empty log level in request")
+		h.recordAudit(r, "settings.log_level.update", "log_level", "admin update of log level rejected: missing log_level",
+			map[string]any{"reason": "missing_level"}, store.AuditStatusFailure, http.StatusBadRequest)
 		http.Error(w, "Missing log_level", http.StatusBadRequest)
 		return
 	}
@@ -606,11 +690,15 @@ func (h *Handlers) HandleLogLevelSet(w http.ResponseWriter, r *http.Request) {
 	sev := logging.ParseSeverity(level)
 	if err := h.store.SetSetting("log_level", sev.String()); err != nil {
 		h.logger.Errorc(r.Context(), "Failed to save log level", "error", err.Error())
+		h.recordAudit(r, "settings.log_level.update", "log_level", "admin update of log level failed",
+			map[string]any{"reason": "save_failed", "level": sev.String()}, store.AuditStatusFailure, http.StatusInternalServerError)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 	h.logger.SetMinLevel(sev)
 	h.logger.Infoc(r.Context(), "Log level changed", "level", sev.String())
+	h.recordAudit(r, "settings.log_level.update", "log_level", "admin changed log level to "+sev.String(),
+		map[string]any{"level": sev.String()}, store.AuditStatusSuccess, http.StatusOK)
 
 	w.Header().Set("Content-Type", "text/html")
 	adminTmpl.ExecuteTemplate(w, "verbosityStatus", verbosityData{Level: sev.String()})

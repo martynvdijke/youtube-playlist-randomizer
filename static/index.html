@@ -85,6 +85,7 @@ document.addEventListener('htmx:configRequest', function(e) {
 <div id="admin-panel">
   <div class="admin-tabs" role="tablist" aria-label="Admin sections">
     <button type="button" class="admin-tab active" role="tab" aria-selected="true" aria-controls="admin-content" hx-get="/api/admin/logs/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Logs</button>
+    <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/audit/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Audit</button>
     <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/settings/umami/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Analytics</button>
     <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/settings/otel/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Telemetry</button>
     <button type="button" class="admin-tab" role="tab" aria-selected="false" aria-controls="admin-content" hx-get="/api/admin/settings/gotify/html" hx-target="#admin-content" hx-swap="innerHTML" hx-trigger="click">Notifications</button>

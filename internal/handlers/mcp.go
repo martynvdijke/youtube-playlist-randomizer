@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/martynvdijke/youtube-playlist-randomizer/internal/audit"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/job"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/models"
 	"github.com/martynvdijke/youtube-playlist-randomizer/internal/store"
@@ -96,7 +97,12 @@ func (h *Handlers) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// All MCP traffic is handled here: read-only calls are not audited, and
+	// mutating tool calls are recorded explicitly below.
+	defer audit.MarkRecorded(r)
+
 	if !h.validMCPToken(r) {
+		h.auditMCPUnauthorized(r)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeMCPResponse(w, http.StatusUnauthorized, rpcResponse{
 			JSONRPC: "2.0",
@@ -164,6 +170,7 @@ func (h *Handlers) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("MCP-Protocol-Version", mcpNegotiateProtocol(req))
 	result, rpcErr := h.dispatchMCP(r.Context(), req)
+	h.auditMCPToolCall(r, req, result, rpcErr)
 	if rpcErr != nil {
 		writeMCPResponse(w, http.StatusOK, rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: rpcErr})
 		return
